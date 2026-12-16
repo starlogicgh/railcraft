@@ -91,6 +91,10 @@ pub struct Layer {
     pub visible: bool,
     /// Locked layers are drawn but cannot be selected or edited.
     pub locked: bool,
+    /// Holds generated benchwork instead of drawings: made and removed with
+    /// the benchwork, can't be drawn on or deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated: Option<crate::benchwork::BenchLayer>,
 }
 
 /// A named group of track pieces the controller treats as one section.
@@ -313,7 +317,7 @@ impl Layout {
             name: name.into(),
             ..Default::default()
         };
-        layout.add_layer("Benchwork", LayerKind::Below, Color::rgb(139, 107, 74));
+        layout.add_layer("Base drawings", LayerKind::Below, Color::rgb(139, 107, 74));
         layout.add_layer("Track", LayerKind::Track, Color::rgb(120, 130, 142));
         layout.add_layer("Scenery", LayerKind::Above, Color::rgb(90, 143, 78));
         layout
@@ -341,6 +345,7 @@ impl Layout {
             .max()
             .unwrap_or(0);
         self.next_id = self.next_id.max(max_id + 1);
+        self.sync_bench_layers();
 
         if !self.layers.iter().any(|l| l.kind.holds_track()) {
             self.add_layer("Track", LayerKind::Track, Color::rgb(120, 130, 142));
@@ -455,8 +460,49 @@ impl Layout {
             color,
             visible: true,
             locked: false,
+            generated: None,
         });
         id
+    }
+
+    /// The layer holding one kind of generated benchwork.
+    pub fn bench_layer(&self, kind: crate::benchwork::BenchLayer) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.generated == Some(kind))
+    }
+
+    /// Make the generated benchwork layers match the settings: one per kind
+    /// of part (no table top on an open grid), at the bottom of the layers
+    /// below the track, in building order. Existing ones keep their place,
+    /// visibility and lock; with benchwork off they all go.
+    pub fn sync_bench_layers(&mut self) {
+        use crate::benchwork::{BenchLayer, BenchStyle};
+        let s = self.benchwork;
+        let wanted = |k: BenchLayer| s.enabled && (k != BenchLayer::Top || s.style == BenchStyle::Table);
+        self.layers.retain(|l| l.generated.is_none_or(wanted));
+        for kind in BenchLayer::ALL {
+            if !wanted(kind) || self.bench_layer(kind).is_some() {
+                continue;
+            }
+            // After the generated layers that are built before it.
+            let at = self
+                .layers
+                .iter()
+                .rposition(|l| l.generated.is_some_and(|g| g < kind))
+                .map_or(0, |i| i + 1);
+            let id = LayerId(self.next());
+            self.layers.insert(
+                at,
+                Layer {
+                    id,
+                    name: kind.name().to_owned(),
+                    kind: LayerKind::Below,
+                    color: kind.color(),
+                    visible: true,
+                    locked: false,
+                    generated: Some(kind),
+                },
+            );
+        }
     }
 
     pub fn layer(&self, id: LayerId) -> Option<&Layer> {

@@ -205,7 +205,7 @@ fn shapes_go_on_drawing_layers() {
     };
     let s = doc.add_shape(None, &rect, &ShapeStyle::default()).unwrap();
     let view = doc.layout_view();
-    assert_eq!(view.layers[0].id, s.layer, "defaults to the benchwork layer");
+    assert_eq!(view.layers[0].id, s.layer, "defaults to the first drawing layer");
     assert_eq!(s.stroke, view.layers[0].color);
 
     let track = doc.layout().default_track_layer().0;
@@ -409,4 +409,109 @@ fn benchwork_follows_the_track() {
     assert!(grid.cut_list.iter().all(|c| c.part != "Top"));
     let parts = doc.benchwork_view(true).parts.unwrap();
     assert_eq!(parts.len(), grid.part_count);
+}
+
+#[test]
+fn benchwork_gets_its_own_layers_and_trackbed() {
+    let mut doc = Document::new();
+    // K track gets cork underlay by default; C track has its own bed.
+    let mut last = add(&mut doc, "marklin-k", "2200", None);
+    for _ in 0..3 {
+        last = add(&mut doc, "marklin-k", "2200", end(last.id, 1));
+    }
+    let view = doc
+        .set_benchwork(BenchworkChanges {
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    let cork = view.cut_list.iter().find(|c| c.part == "Trackbed").expect("cork");
+    assert!((cork.length_mm - 720.0).abs() < 2.0, "{cork:?}");
+
+    let layers = doc.layout_view().layers;
+    let generated: Vec<&str> = layers
+        .iter()
+        .filter(|l| l.generated.is_some())
+        .map(|l| l.name.as_str())
+        .collect();
+    assert_eq!(generated, ["Frame", "Table top", "Risers", "Roadbed", "Trackbed"]);
+    let top = layers.iter().find(|l| l.name == "Table top").unwrap();
+    assert!(top.items > 0);
+
+    // Generated layers can't be drawn on or deleted; drawings still default
+    // to the user's own layer.
+    let rect = ShapeGeometry::Rect {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 100.0,
+        y2: 100.0,
+    };
+    assert!(matches!(
+        doc.add_shape(Some(top.id), &rect, &ShapeStyle::default()),
+        Err(OpError::GeneratedLayer(_))
+    ));
+    assert!(matches!(
+        doc.delete_layer(top.id, None),
+        Err(OpError::GeneratedLayer(_))
+    ));
+    let shape = doc.add_shape(None, &rect, &ShapeStyle::default()).unwrap();
+    assert_eq!(
+        doc.layout()
+            .layer(railcraft_core::LayerId(shape.layer))
+            .unwrap()
+            .name,
+        "Base drawings"
+    );
+
+    // Hiding sticks across regeneration; switching off removes them.
+    doc.update_layer(
+        top.id,
+        &LayerChanges {
+            visible: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    doc.set_benchwork(BenchworkChanges {
+        trackbed: Some(railcraft_core::TrackbedMode::Off),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        !doc.layout()
+            .layer(railcraft_core::LayerId(top.id))
+            .unwrap()
+            .visible
+    );
+    assert!(
+        doc.benchwork_view(false)
+            .cut_list
+            .iter()
+            .all(|c| c.part != "Trackbed")
+    );
+    doc.set_benchwork(BenchworkChanges {
+        enabled: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(doc.layout_view().layers.iter().all(|l| l.generated.is_none()));
+}
+
+#[test]
+fn text_labels_default_to_an_above_track_layer() {
+    let mut doc = Document::new();
+    let label = doc
+        .add_shape(
+            None,
+            &ShapeGeometry::Text {
+                x: 0.0,
+                y: 0.0,
+                text: "Station".into(),
+                size: None,
+            },
+            &ShapeStyle::default(),
+        )
+        .unwrap();
+    let layer = doc.layout().layer(railcraft_core::LayerId(label.layer)).unwrap();
+    assert_eq!(layer.name, "Scenery");
 }

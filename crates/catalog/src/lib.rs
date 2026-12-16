@@ -55,6 +55,8 @@ pub struct TrackSystem {
     pub manufacturer: String,
     /// Track gauge in millimetres (H0 = 16.5).
     pub gauge: f64,
+    /// Track with its own moulded ballast bed (needs no cork underlay).
+    pub ballasted: bool,
     pub pieces: Vec<CatalogPiece>,
 }
 
@@ -83,6 +85,7 @@ impl TrackSystem {
             name: file.name,
             manufacturer: file.manufacturer,
             gauge: file.gauge,
+            ballasted: file.ballasted,
             pieces,
         })
     }
@@ -121,6 +124,8 @@ struct SystemFile {
     name: String,
     manufacturer: String,
     gauge: f64,
+    #[serde(default)]
+    ballasted: bool,
     pieces: Vec<PieceSpec>,
 }
 

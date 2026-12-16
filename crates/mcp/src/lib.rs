@@ -52,7 +52,9 @@ get_layout lists height conflicts (too steep, steps, too little clearance) to fi
 Benchwork is generated from the track and its heights and follows every change: switch it on \
 with set_benchwork (style table or open_grid, sizes in mm), then get_benchwork gives the \
 modules, a cut list, timber and plywood totals, and warnings to fix (risers too short, \
-roadbed without support, turnouts across module joints). \
+roadbed without support, turnouts across module joints). It is drawn on its own generated \
+layers (frame, table top, risers, roadbed, trackbed = cork underlay): hide, lock or move them \
+with update_layer and move_layer, but they can't be drawn on or deleted. \
 The human user sees every change live in the RailCraft window.";
 
 /// Called after every change, e.g. to make the GUI redraw.
@@ -207,7 +209,9 @@ pub struct SetBlockParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AddShapeParams {
-    /// Below- or above-track layer id (default: the first such layer).
+    /// Below- or above-track layer id. Default: for text the first
+    /// above-track layer, for other shapes the first below-track layer that
+    /// is not generated benchwork.
     pub layer: Option<u64>,
     pub geometry: ShapeGeometry,
     #[serde(flatten)]
@@ -548,7 +552,7 @@ impl RailCraftServer {
     // --- Shapes ---
 
     #[tool(
-        description = "Draw a shape (rect, polygon, polyline or text) on a below-track layer (benchwork, walls) or an above-track layer (scenery, labels)."
+        description = "Draw a shape (rect, polygon, polyline or text) on a below-track layer (base drawings, walls) or an above-track layer (scenery, labels); not on the generated benchwork layers."
     )]
     async fn add_shape(&self, Parameters(p): Parameters<AddShapeParams>) -> ToolResult<ShapeView> {
         self.edit(|d| d.add_shape(p.layer, &p.geometry, &p.style))

@@ -14,8 +14,9 @@
 //!   standing on the joists ("cookie-cutter"), so ramps are just risers of
 //!   different heights.
 //!
-//! Heights: `top_height` is the height above the floor of track height 0's
-//! roadbed (or table) surface. Track heights add to it.
+//! Heights: `top_height` is the height above the floor of the woodwork
+//! (roadbed or table) under track at height 0. Track heights add to it; a
+//! cork trackbed lies on the woodwork and lifts the track by its thickness.
 
 use crate::geometry::PieceGeometry;
 use crate::heights::HeightReport;
@@ -72,6 +73,11 @@ pub struct BenchworkSettings {
     pub riser_spacing: f64,
     /// Shortest riser that can be fixed (shorter ones are flagged).
     pub min_riser: f64,
+    /// Cork underlay under the track.
+    pub trackbed: TrackbedMode,
+    pub trackbed_thickness: f64,
+    /// Underlay beyond the track bed, each side.
+    pub trackbed_margin: f64,
 }
 
 impl Default for BenchworkSettings {
@@ -93,6 +99,69 @@ impl Default for BenchworkSettings {
             grid_drop: 100.0,
             riser_spacing: 300.0,
             min_riser: 20.0,
+            trackbed: TrackbedMode::Auto,
+            trackbed_thickness: 3.0,
+            trackbed_margin: 5.0,
+        }
+    }
+}
+
+/// Whether track gets a cork (or foam) underlay strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackbedMode {
+    /// Under track without its own moulded ballast bed (not under Märklin C).
+    #[default]
+    Auto,
+    /// Under all track.
+    On,
+    /// None.
+    Off,
+}
+
+/// The layers the generated benchwork is drawn on, bottom to top.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchLayer {
+    /// Beams, joists and legs.
+    Frame,
+    /// The plywood top of a table.
+    Top,
+    Risers,
+    Roadbed,
+    /// Cork underlay directly under the track.
+    Trackbed,
+}
+
+impl BenchLayer {
+    pub const ALL: [BenchLayer; 5] = [
+        Self::Frame,
+        Self::Top,
+        Self::Risers,
+        Self::Roadbed,
+        Self::Trackbed,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Frame => "Frame",
+            Self::Top => "Table top",
+            Self::Risers => "Risers",
+            Self::Roadbed => "Roadbed",
+            Self::Trackbed => "Trackbed",
+        }
+    }
+
+    pub fn color(self) -> crate::layout::Color {
+        use crate::layout::Color;
+        match self {
+            Self::Frame => Color::rgb(150, 112, 72),
+            Self::Top => Color::rgb(92, 76, 58),
+            Self::Risers => Color::rgb(224, 138, 48),
+            Self::Roadbed => Color::rgb(216, 176, 112),
+            Self::Trackbed => Color::rgb(176, 120, 86),
         }
     }
 }
@@ -109,9 +178,21 @@ pub enum BenchPartKind {
     Leg,
     Roadbed,
     Riser,
+    Trackbed,
 }
 
 impl BenchPartKind {
+    /// The layer it is drawn on.
+    pub fn layer(self) -> BenchLayer {
+        match self {
+            Self::SideBeam | Self::EndBeam | Self::Joist | Self::Leg => BenchLayer::Frame,
+            Self::Top => BenchLayer::Top,
+            Self::Riser => BenchLayer::Risers,
+            Self::Roadbed => BenchLayer::Roadbed,
+            Self::Trackbed => BenchLayer::Trackbed,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Top => "Top",
@@ -121,10 +202,11 @@ impl BenchPartKind {
             Self::Leg => "Leg",
             Self::Roadbed => "Roadbed",
             Self::Riser => "Riser",
+            Self::Trackbed => "Trackbed",
         }
     }
 
-    /// Cut from plywood sheet rather than timber.
+    /// Cut from plywood sheet rather than timber (cork is neither).
     pub fn is_sheet(self) -> bool {
         matches!(self, Self::Top | Self::Roadbed)
     }
@@ -188,7 +270,12 @@ impl Benchwork {
     /// Identical parts counted together, timber first, longest first.
     pub fn cut_list(&self, settings: &BenchworkSettings) -> Vec<CutLine> {
         let mut lines: BTreeMap<(bool, String, BenchPartKind, i64, i64), usize> = BTreeMap::new();
+        let mut cork: BTreeMap<i64, f64> = BTreeMap::new();
         for p in &self.parts {
+            if p.kind == BenchPartKind::Trackbed {
+                *cork.entry(p.width.round() as i64).or_default() += p.length;
+                continue;
+            }
             let material = material(p.kind, settings);
             let key = (
                 p.kind.is_sheet(),
@@ -199,7 +286,7 @@ impl Benchwork {
             );
             *lines.entry(key).or_default() += 1;
         }
-        lines
+        let mut out: Vec<CutLine> = lines
             .into_iter()
             .map(|((_, material, kind, l, w), count)| CutLine {
                 kind,
@@ -208,13 +295,26 @@ impl Benchwork {
                 width: -w as f64,
                 count,
             })
-            .collect()
+            .collect();
+        // Cork comes in strips: one line per strip width, the total length.
+        out.extend(cork.into_iter().rev().map(|(w, length)| CutLine {
+            kind: BenchPartKind::Trackbed,
+            material: material(BenchPartKind::Trackbed, settings),
+            length: length.round(),
+            width: w as f64,
+            count: 1,
+        }));
+        out
     }
 
     /// Running length of timber per material, mm.
     pub fn timber_totals(&self, settings: &BenchworkSettings) -> Vec<(String, f64)> {
         let mut totals: BTreeMap<String, f64> = BTreeMap::new();
-        for p in self.parts.iter().filter(|p| !p.kind.is_sheet()) {
+        for p in self
+            .parts
+            .iter()
+            .filter(|p| !p.kind.is_sheet() && p.kind != BenchPartKind::Trackbed)
+        {
             // A riser is cut from a board as wide as the timber is deep.
             let run = if p.kind == BenchPartKind::Riser {
                 p.width
@@ -240,6 +340,7 @@ fn material(kind: BenchPartKind, s: &BenchworkSettings) -> String {
     match kind {
         BenchPartKind::Top | BenchPartKind::Roadbed => format!("{} mm plywood", fmt_mm(s.sheet_thickness)),
         BenchPartKind::Leg => format!("{0} × {0} timber", fmt_mm(s.leg_size)),
+        BenchPartKind::Trackbed => format!("{} mm cork", fmt_mm(s.trackbed_thickness)),
         _ => format!(
             "{} × {} timber",
             fmt_mm(s.timber_thickness),
@@ -261,13 +362,25 @@ struct Line {
     piece: PieceId,
     switchwork: bool,
     half_bed: f64,
+    /// Gets a cork underlay.
+    underlay: bool,
     points: Vec<(DVec2, f64)>,
+}
+
+/// What the generator needs to know about a piece's track system.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackInfo {
+    /// Width of the track bed (sleepers or moulded ballast), mm.
+    pub bed_width: f64,
+    /// Has its own moulded ballast bed (needs no underlay).
+    pub ballasted: bool,
 }
 
 fn sample_lines(
     layout: &Layout,
     report: &HeightReport,
-    bed_width: &dyn Fn(&PlacedPiece) -> f64,
+    info: &dyn Fn(&PlacedPiece) -> TrackInfo,
+    mode: TrackbedMode,
 ) -> Vec<Line> {
     let mut lines = Vec::new();
     for piece in &layout.pieces {
@@ -276,6 +389,12 @@ fn sample_lines(
         let height_of = |pos: DVec2| {
             let i = local.iter().position(|c| c.pos.distance(pos) < 1e-6)?;
             heights.and_then(|h| h.get(i)).copied()
+        };
+        let track = info(piece);
+        let underlay = match mode {
+            TrackbedMode::On => true,
+            TrackbedMode::Off => false,
+            TrackbedMode::Auto => !track.ballasted,
         };
         let switchwork = matches!(
             piece.geometry,
@@ -302,7 +421,8 @@ fn sample_lines(
             lines.push(Line {
                 piece: piece.id,
                 switchwork,
-                half_bed: bed_width(piece) / 2.0,
+                half_bed: track.bed_width / 2.0,
+                underlay,
                 points,
             });
         }
@@ -335,15 +455,15 @@ fn ring(ls: &LineString<f64>) -> Vec<DVec2> {
     pts
 }
 
-/// Build the benchwork for a layout. `bed_width` gives the width of a
-/// piece's track bed (it depends on the track system's gauge).
+/// Build the benchwork for a layout. `info` tells about a piece's track
+/// system: its bed width and whether it has its own ballast bed.
 pub fn generate(
     layout: &Layout,
     report: &HeightReport,
     s: &BenchworkSettings,
-    bed_width: &dyn Fn(&PlacedPiece) -> f64,
+    info: &dyn Fn(&PlacedPiece) -> TrackInfo,
 ) -> Benchwork {
-    let lines = sample_lines(layout, report, bed_width);
+    let lines = sample_lines(layout, report, info, s.trackbed);
     let mut out = Benchwork::default();
     if lines.is_empty() {
         return out;
@@ -503,6 +623,61 @@ pub fn generate(
                     length: w.max(h),
                     width: w.min(h),
                     thickness: t,
+                    pieces,
+                });
+            }
+        }
+    }
+
+    // Trackbed: cork strips under the track, level ones per height.
+    let mut cork_groups: BTreeMap<Option<i64>, Vec<&Line>> = BTreeMap::new();
+    for l in lines.iter().filter(|l| l.underlay) {
+        let (lo, hi) = l
+            .points
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(a, b), &(_, h)| (a.min(h), b.max(h)));
+        cork_groups
+            .entry((hi - lo < 0.5).then(|| lo.round() as i64))
+            .or_default()
+            .push(l);
+    }
+    let tb = s.trackbed_thickness;
+    for group in cork_groups.values() {
+        let area = union_all(group.iter().map(|l| strip(l, s.trackbed_margin)));
+        for (m, module) in out.modules.iter().enumerate() {
+            for poly in area.intersection(&rect_poly(module.min, module.max)) {
+                if poly.unsigned_area() < 100.0 {
+                    continue;
+                }
+                let (mut lo, mut hi, mut length, mut width) = (f64::MAX, f64::MIN, 0.0, 0.0_f64);
+                let mut pieces = Vec::new();
+                for l in group {
+                    for w in l.points.windows(2) {
+                        let mid = w[0].0.lerp(w[1].0, 0.5);
+                        if poly.contains(&Point::new(mid.x, mid.y)) {
+                            length += w[0].0.distance(w[1].0);
+                            lo = lo.min(w[0].1.min(w[1].1));
+                            hi = hi.max(w[0].1.max(w[1].1));
+                            width = width.max(2.0 * (l.half_bed + s.trackbed_margin));
+                            if !pieces.contains(&l.piece) {
+                                pieces.push(l.piece);
+                            }
+                        }
+                    }
+                }
+                if pieces.is_empty() {
+                    continue;
+                }
+                out.parts.push(BenchPart {
+                    kind: BenchPartKind::Trackbed,
+                    module: m,
+                    outline: ring(poly.exterior()),
+                    holes: poly.interiors().iter().map(ring).collect(),
+                    z_bottom: z0 + lo,
+                    z_top: z0 + hi + tb,
+                    length,
+                    width,
+                    thickness: tb,
                     pieces,
                 });
             }
@@ -904,7 +1079,10 @@ mod tests {
     }
 
     fn build(layout: &Layout, s: &BenchworkSettings) -> Benchwork {
-        generate(layout, &heights::solve(layout), s, &|_| 40.0)
+        generate(layout, &heights::solve(layout), s, &|_| TrackInfo {
+            bed_width: 40.0,
+            ballasted: false,
+        })
     }
 
     #[test]
@@ -979,5 +1157,89 @@ mod tests {
             "{:?}",
             b.warnings
         );
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+    use crate::geometry::Pose;
+    use crate::heights;
+
+    #[test]
+    fn trackbed_follows_the_track_and_the_mode() {
+        let mut layout = Layout::new("t");
+        for i in 0..4 {
+            layout.add_piece(
+                "k/2200",
+                PieceGeometry::Straight { length: 180.0 },
+                Pose::new(i as f64 * 180.0, 0.0, 0.0),
+            );
+        }
+        let report = heights::solve(&layout);
+        let s = BenchworkSettings::default();
+        let k = |_: &PlacedPiece| TrackInfo {
+            bed_width: 30.0,
+            ballasted: false,
+        };
+        let c = |_: &PlacedPiece| TrackInfo {
+            bed_width: 40.0,
+            ballasted: true,
+        };
+        let cork = |b: &Benchwork| {
+            b.cut_list(&s)
+                .into_iter()
+                .find(|l| l.kind == BenchPartKind::Trackbed)
+        };
+        let line = cork(&generate(&layout, &report, &s, &k)).expect("cork under K track");
+        assert!((line.length - 720.0).abs() < 1.0, "{line:?}");
+        assert!((line.width - 40.0).abs() < 0.5);
+        assert!(
+            cork(&generate(&layout, &report, &s, &c)).is_none(),
+            "none under C track"
+        );
+        let on = BenchworkSettings {
+            trackbed: TrackbedMode::On,
+            ..s
+        };
+        assert!(cork(&generate(&layout, &report, &on, &c)).is_some());
+    }
+
+    #[test]
+    fn bench_layers_follow_the_settings() {
+        let mut layout = Layout::new("t");
+        let below = layout.layers[0].id;
+        layout.benchwork.enabled = true;
+        layout.sync_bench_layers();
+        let names: Vec<&str> = layout.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            &names[..6],
+            [
+                "Frame",
+                "Table top",
+                "Risers",
+                "Roadbed",
+                "Trackbed",
+                "Base drawings"
+            ]
+        );
+
+        // Hidden stays hidden; an open grid has no top.
+        let risers = layout.bench_layer(BenchLayer::Risers).unwrap().id;
+        layout.layer_mut(risers).unwrap().visible = false;
+        layout.benchwork.style = BenchStyle::OpenGrid;
+        layout.sync_bench_layers();
+        assert!(layout.bench_layer(BenchLayer::Top).is_none());
+        assert!(!layout.layer(risers).unwrap().visible);
+
+        // Back to a table: the top comes back in its place.
+        layout.benchwork.style = BenchStyle::Table;
+        layout.sync_bench_layers();
+        assert_eq!(layout.layers[1].generated, Some(BenchLayer::Top));
+
+        layout.benchwork.enabled = false;
+        layout.sync_bench_layers();
+        assert!(layout.layers.iter().all(|l| l.generated.is_none()));
+        assert_eq!(layout.layers[0].id, below);
     }
 }

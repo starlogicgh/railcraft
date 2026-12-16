@@ -74,6 +74,10 @@ pub enum OpError {
     #[error("a layout needs at least one track layer")]
     LastTrackLayer,
     #[error(
+        "layer '{0}' holds generated benchwork: it can't be drawn on or deleted (switch benchwork off with set_benchwork to remove it)"
+    )]
+    GeneratedLayer(String),
+    #[error(
         "layer '{name}' still holds {items} item(s); give move_to (another layer of the same kind) or delete them first"
     )]
     LayerNotEmpty { name: String, items: usize },
@@ -192,7 +196,11 @@ impl Document {
             let systems = &self.systems;
             let bed = |p: &PlacedPiece| {
                 let system = p.article.split_once('/').map_or("", |(s, _)| s);
-                systems.iter().find(|s| s.id == system).map_or(16.5, |s| s.gauge) * 2.4
+                let sys = systems.iter().find(|s| s.id == system);
+                benchwork::TrackInfo {
+                    bed_width: sys.map_or(16.5, |s| s.gauge) * 2.4,
+                    ballasted: sys.is_some_and(|s| s.ballasted),
+                }
             };
             benchwork::generate(&self.layout, &self.report, &settings, &bed)
         } else {
@@ -263,8 +271,10 @@ impl Document {
         Ok(id)
     }
 
-    /// A drawing layer for shapes: `layer` if given, else the first below-track layer.
-    fn drawing_layer(&self, layer: Option<u64>) -> Result<LayerId, OpError> {
+    /// A drawing layer for shapes: `layer` if given, else the first
+    /// above-track layer for text (labels go over the track) and the first
+    /// below-track layer for the rest; either falls back to the other.
+    fn drawing_layer(&self, layer: Option<u64>, text: bool) -> Result<LayerId, OpError> {
         let id = match layer {
             Some(id) => {
                 let l = self.layer_ref(id)?;
@@ -275,9 +285,12 @@ impl Document {
                         needed: "shapes go on a below- or above-track layer",
                     });
                 }
+                if l.generated.is_some() {
+                    return Err(OpError::GeneratedLayer(l.name.clone()));
+                }
                 l.id
             }
-            None => match self.layout.layers.iter().find(|l| !l.kind.holds_track()) {
+            None => match self.default_drawing_layer(text) {
                 Some(l) => l.id,
                 None => {
                     return Err(OpError::WrongLayerKind {
@@ -290,6 +303,17 @@ impl Document {
         };
         self.check_unlocked(id)?;
         Ok(id)
+    }
+
+    fn default_drawing_layer(&self, text: bool) -> Option<&railcraft_core::Layer> {
+        let drawable = |l: &&railcraft_core::Layer| !l.kind.holds_track() && l.generated.is_none();
+        let preferred = if text { LayerKind::Above } else { LayerKind::Below };
+        let layers = &self.layout.layers;
+        layers
+            .iter()
+            .filter(drawable)
+            .find(|l| l.kind == preferred)
+            .or_else(|| layers.iter().find(drawable))
     }
 
     // --- Catalog ---------------------------------------------------------------
@@ -407,7 +431,9 @@ impl Document {
     }
 
     fn layer_view(&self, l: &railcraft_core::Layer) -> LayerView {
-        let items = if l.kind.holds_track() {
+        let items = if let Some(g) = l.generated {
+            self.bench.parts.iter().filter(|p| p.kind.layer() == g).count()
+        } else if l.kind.holds_track() {
             self.layout.pieces.iter().filter(|p| p.layer == l.id).count()
         } else {
             self.layout.shapes.iter().filter(|s| s.layer == l.id).count()
@@ -420,6 +446,7 @@ impl Document {
             visible: l.visible,
             locked: l.locked,
             items,
+            generated: l.generated,
         }
     }
 
@@ -825,6 +852,7 @@ impl Document {
                     .iter()
                     .map(|p| BenchPartView {
                         kind: p.kind,
+                        layer: p.kind.layer(),
                         module: module_name(p.module),
                         outline: p.outline.iter().map(|v| [round(v.x), round(v.y)]).collect(),
                         z_bottom: round(p.z_bottom),
@@ -880,7 +908,10 @@ impl Document {
         if let Some(v) = c.style {
             s.style = v;
         }
-        let sizes: [(&str, Option<f64>, &mut f64, f64); 14] = [
+        if let Some(v) = c.trackbed {
+            s.trackbed = v;
+        }
+        let sizes: [(&str, Option<f64>, &mut f64, f64); 16] = [
             ("top_height", c.top_height, &mut s.top_height, 100.0),
             ("margin", c.margin, &mut s.margin, 0.0),
             (
@@ -910,6 +941,13 @@ impl Document {
             ("grid_drop", c.grid_drop, &mut s.grid_drop, 0.0),
             ("riser_spacing", c.riser_spacing, &mut s.riser_spacing, 50.0),
             ("min_riser", c.min_riser, &mut s.min_riser, 0.0),
+            (
+                "trackbed_thickness",
+                c.trackbed_thickness,
+                &mut s.trackbed_thickness,
+                0.5,
+            ),
+            ("trackbed_margin", c.trackbed_margin, &mut s.trackbed_margin, 0.0),
         ];
         for (name, value, field, min) in sizes {
             if let Some(v) = value {
@@ -927,6 +965,7 @@ impl Document {
             ));
         }
         self.layout.benchwork = s;
+        self.layout.sync_bench_layers();
         self.changed();
         Ok(self.benchwork_view(false))
     }
@@ -977,6 +1016,9 @@ impl Document {
     /// kind of content) receives it.
     pub fn delete_layer(&mut self, id: u64, move_to: Option<u64>) -> Result<(), OpError> {
         let layer = self.layer_ref(id)?.clone();
+        if layer.generated.is_some() {
+            return Err(OpError::GeneratedLayer(layer.name));
+        }
         let track = layer.kind.holds_track();
         if track && self.layout.layers.iter().filter(|l| l.kind.holds_track()).count() == 1 {
             return Err(OpError::LastTrackLayer);
@@ -1130,7 +1172,7 @@ impl Document {
         geometry: &ShapeGeometry,
         style: &ShapeStyle,
     ) -> Result<ShapeView, OpError> {
-        let layer = self.drawing_layer(layer)?;
+        let layer = self.drawing_layer(layer, matches!(geometry, ShapeGeometry::Text { .. }))?;
         let kind = geometry.to_kind().map_err(OpError::InvalidShape)?;
         let layer_color = self
             .layout
@@ -1168,7 +1210,7 @@ impl Document {
         let sid = ShapeId(id);
         let current = self.layout.shape(sid).ok_or(OpError::UnknownShape(id))?.layer;
         self.check_unlocked(current)?;
-        let layer = layer.map(|l| self.drawing_layer(Some(l))).transpose()?;
+        let layer = layer.map(|l| self.drawing_layer(Some(l), false)).transpose()?;
         let kind = geometry
             .map(|g| g.to_kind().map_err(OpError::InvalidShape))
             .transpose()?;

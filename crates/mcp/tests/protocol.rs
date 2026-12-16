@@ -319,6 +319,27 @@ async fn agent_generates_benchwork() {
         full["part_count"].as_u64().unwrap()
     );
 
+    // The benchwork is on its own layers, which can't be drawn on.
+    let layout = call(&client, "get_layout", json!({})).await;
+    let layers = structured(&layout)["layers"].as_array().unwrap().clone();
+    let roadbed = layers
+        .iter()
+        .find(|l| l["generated"] == json!("roadbed"))
+        .expect("a roadbed layer");
+    assert!(roadbed["items"].as_u64().unwrap() > 0);
+    assert!(
+        !layers.iter().any(|l| l["generated"] == json!("top")),
+        "no table top on an open grid"
+    );
+    let drawn = call(
+        &client,
+        "add_shape",
+        json!({"layer": roadbed["id"], "geometry": {"kind": "rect", "x1": 0, "y1": 0, "x2": 10, "y2": 10}}),
+    )
+    .await;
+    assert_eq!(drawn.is_error, Some(true));
+    assert!(format!("{:?}", drawn.content).contains("generated"));
+
     let bad = call(&client, "set_benchwork", json!({"max_module_width": 5000})).await;
     assert_eq!(bad.is_error, Some(true));
     client.cancel().await.ok();

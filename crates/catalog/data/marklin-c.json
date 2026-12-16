@@ -3,6 +3,7 @@
   "name": "Märklin C",
   "manufacturer": "Märklin",
   "gauge": 16.5,
+  "ballasted": true,
   "pieces": [
     { "article": "24064", "name": "Straight 64.3 mm", "shape": { "kind": "straight", "length": 64.3 } },
     { "article": "24071", "name": "Straight 70.8 mm", "shape": { "kind": "straight", "length": 70.8 } },

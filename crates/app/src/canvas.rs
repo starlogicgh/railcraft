@@ -3,8 +3,8 @@
 use crate::selection::Selection;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2};
 use railcraft_core::{
-    BenchPart, BenchPartKind, Benchwork, Color, HeightConflict, LayerKind, Layout, PieceGeometry, PieceId,
-    PlacedPiece, Pose, Shape, ShapeKind, glam::DVec2, snap::free_connectors,
+    BenchLayer, BenchPart, BenchPartKind, Benchwork, Color, HeightConflict, Layer, LayerKind, Layout,
+    PieceGeometry, PieceId, PlacedPiece, Pose, Shape, ShapeKind, glam::DVec2, snap::free_connectors,
 };
 use railcraft_document::{Document, EndRef, ShapeGeometry};
 
@@ -408,10 +408,6 @@ pub fn show(
     let (lo, hi) = report.range();
     let conflicted: Vec<PieceId> = report.conflicts.iter().flat_map(|c| c.pieces()).collect();
 
-    if state.show_benchwork {
-        draw_benchwork(&painter, rect, view, doc.benchwork());
-    }
-
     for layer in layout.draw_order() {
         if !layer.visible {
             continue;
@@ -459,6 +455,11 @@ pub fn show(
                 );
             }
             LayerKind::Below | LayerKind::Above => {
+                if let Some(kind) = layer.generated
+                    && state.show_benchwork
+                {
+                    draw_bench_layer(&painter, rect, view, doc.benchwork(), kind, c32(layer.color));
+                }
                 for shape in layout.shapes.iter().filter(|s| s.layer == layer.id) {
                     draw_shape(&painter, rect, view, shape, layer.locked);
                     if sel.shapes.contains(&shape.id.0) {
@@ -468,6 +469,16 @@ pub fn show(
                 }
             }
         }
+    }
+
+    if state.show_benchwork {
+        draw_bench_marks(
+            &painter,
+            rect,
+            view,
+            doc.benchwork(),
+            layout.bench_layer(BenchLayer::Frame),
+        );
     }
 
     // Overlays: block names, heights, conflicts, open and selected ends.
@@ -702,50 +713,58 @@ fn draw_track(
     }
 }
 
-/// The generated benchwork, seen from above: modules (table top or open
-/// frame), legs, roadbed outlines and risers, and warning markers.
-fn draw_benchwork(painter: &egui::Painter, rect: egui::Rect, view: &View, bench: &Benchwork) {
-    const TOP: Color32 = Color32::from_rgb(58, 48, 38);
-    const FRAME: Color32 = Color32::from_rgb(150, 112, 72);
-    const LEG: Color32 = Color32::from_rgb(105, 76, 48);
-    const ROADBED: Color32 = Color32::from_rgb(205, 170, 120);
-    const RISER: Color32 = Color32::from_rgb(190, 140, 80);
+/// One generated benchwork layer, seen from above, in its layer colour.
+fn draw_bench_layer(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view: &View,
+    bench: &Benchwork,
+    layer: BenchLayer,
+    color: Color32,
+) {
     let pts = |outline: &[DVec2]| {
         outline
             .iter()
             .map(|&p| view.to_screen(rect, p))
             .collect::<Vec<Pos2>>()
     };
-    let order = |k: BenchPartKind| match k {
-        BenchPartKind::Top => 0,
-        BenchPartKind::SideBeam | BenchPartKind::EndBeam | BenchPartKind::Joist => 1,
-        BenchPartKind::Leg => 2,
-        BenchPartKind::Riser => 3,
-        BenchPartKind::Roadbed => 4,
-    };
-    let mut parts: Vec<&BenchPart> = bench.parts.iter().collect();
-    parts.sort_by_key(|p| order(p.kind));
+    // Legs over beams.
+    let mut parts: Vec<&BenchPart> = bench.parts.iter().filter(|p| p.kind.layer() == layer).collect();
+    parts.sort_by_key(|p| p.kind == BenchPartKind::Leg);
     for part in parts {
         let outline = pts(&part.outline);
         match part.kind {
             BenchPartKind::Top => {
-                painter.add(egui::Shape::convex_polygon(outline, TOP, Stroke::NONE));
+                painter.add(egui::Shape::convex_polygon(
+                    outline,
+                    color.gamma_multiply(0.6),
+                    Stroke::new(1.0, color),
+                ));
             }
             BenchPartKind::SideBeam | BenchPartKind::EndBeam | BenchPartKind::Joist => {
                 painter.add(egui::Shape::convex_polygon(
                     outline,
-                    FRAME.gamma_multiply(0.55),
-                    Stroke::new(1.0, FRAME),
+                    color.gamma_multiply(0.55),
+                    Stroke::new(1.0, color),
                 ));
             }
             BenchPartKind::Leg => {
-                painter.add(egui::Shape::convex_polygon(outline, LEG, Stroke::new(1.0, FRAME)));
+                painter.add(egui::Shape::convex_polygon(
+                    outline,
+                    dim(color),
+                    Stroke::new(1.0, color),
+                ));
             }
             BenchPartKind::Riser => {
-                painter.add(egui::Shape::convex_polygon(outline, RISER, Stroke::NONE));
+                painter.add(egui::Shape::convex_polygon(outline, color, Stroke::NONE));
             }
-            BenchPartKind::Roadbed => {
-                let stroke = Stroke::new(1.5, ROADBED);
+            BenchPartKind::Roadbed | BenchPartKind::Trackbed => {
+                let width = if part.kind == BenchPartKind::Roadbed {
+                    1.5
+                } else {
+                    1.0
+                };
+                let stroke = Stroke::new(width, color);
                 painter.add(egui::Shape::closed_line(outline, stroke));
                 for hole in &part.holes {
                     painter.add(egui::Shape::closed_line(pts(hole), stroke));
@@ -753,15 +772,29 @@ fn draw_benchwork(painter: &egui::Painter, rect: egui::Rect, view: &View, bench:
             }
         }
     }
-    for m in &bench.modules {
-        let at = view.to_screen(rect, DVec2::new(m.min.x, m.max.y)) + Vec2::new(6.0, 4.0);
-        painter.text(
-            at,
-            egui::Align2::LEFT_TOP,
-            &m.name,
-            egui::FontId::proportional(11.0),
-            ROADBED.gamma_multiply(0.8),
-        );
+}
+
+/// Over everything below the track: module names, which belong to the
+/// frame (shown when its layer is), and warning markers, shown whatever is
+/// hidden because they are problems to fix.
+fn draw_bench_marks(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view: &View,
+    bench: &Benchwork,
+    frame: Option<&Layer>,
+) {
+    if let Some(frame) = frame.filter(|l| l.visible) {
+        for m in &bench.modules {
+            let at = view.to_screen(rect, DVec2::new(m.min.x, m.max.y)) + Vec2::new(6.0, 4.0);
+            painter.text(
+                at,
+                egui::Align2::LEFT_TOP,
+                &m.name,
+                egui::FontId::proportional(11.0),
+                c32(frame.color),
+            );
+        }
     }
     for w in &bench.warnings {
         let p = view.to_screen(rect, w.at);

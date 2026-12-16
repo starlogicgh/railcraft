@@ -8,7 +8,7 @@ use crate::selection::Selection;
 use crate::{Pane, RailCraftApp, Renaming, theme};
 use eframe::egui::{self, Color32, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 use railcraft_catalog::Category;
-use railcraft_core::{BenchPartKind, BenchStyle, Color};
+use railcraft_core::{BenchPartKind, BenchStyle, Color, TrackbedMode};
 use railcraft_document::{
     BenchworkChanges, BlockChanges, Document, LayerChanges, LayerKindView, LayerView, PieceView,
     ShapeGeometry, ShapeStyle,
@@ -598,12 +598,22 @@ impl RailCraftApp {
         }
     }
 
+    /// Click on a layer: highlight it, and draw new items on it unless it
+    /// holds generated benchwork.
+    fn pick_layer(&mut self, id: u64, kind: LayerKindView, generated: bool) {
+        if generated {
+            self.layer_sel = Some(id);
+        } else {
+            self.make_active(id, kind);
+        }
+    }
+
     fn layers(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
         let layers = doc.layout_view().layers;
         let default_track = doc.layout().default_track_layer().0;
         let default_drawing = layers
             .iter()
-            .find(|l| l.kind != LayerKindView::Track)
+            .find(|l| l.kind != LayerKindView::Track && l.generated.is_none())
             .map(|l| l.id);
         let mut action: Option<Deferred> = None;
 
@@ -616,7 +626,7 @@ impl RailCraftApp {
                         for (kind, name) in [
                             (LayerKindView::Above, "Above track (scenery, labels)"),
                             (LayerKindView::Track, "Track"),
-                            (LayerKindView::Below, "Below track (benchwork)"),
+                            (LayerKindView::Below, "Below track (base drawings)"),
                         ] {
                             if ui.button(name).clicked() {
                                 let n = layers.len() + 1;
@@ -635,13 +645,15 @@ impl RailCraftApp {
                             ui.label(weak("Click a layer to draw on it").size(11.0));
                             return;
                         };
-                        if icons::small(
-                            ui,
-                            Icon::Trash,
-                            theme::TEXT,
-                            "Delete layer (contents move to another layer)",
-                        )
-                        .clicked()
+                        let generated = layers.iter().any(|l| l.id == id && l.generated.is_some());
+                        if !generated
+                            && icons::small(
+                                ui,
+                                Icon::Trash,
+                                theme::TEXT,
+                                "Delete layer (contents move to another layer)",
+                            )
+                            .clicked()
                         {
                             let track = layers
                                 .iter()
@@ -676,6 +688,7 @@ impl RailCraftApp {
         let mut section = None;
         for l in layers.iter().rev() {
             let id = l.id;
+            let generated = l.generated.is_some();
             let group = match l.kind {
                 LayerKindView::Above => "ABOVE TRACK",
                 LayerKindView::Track => "TRACK",
@@ -750,20 +763,35 @@ impl RailCraftApp {
                         }
                     }
                     _ => {
+                        if generated {
+                            icons::small(
+                                ui,
+                                Icon::Bench,
+                                theme::TEXT_WEAK,
+                                "Generated from the track (Benchwork panel)",
+                            );
+                        }
                         let text = RichText::new(&l.name);
                         let text = if active { text.color(Color32::WHITE) } else { text };
                         let name = ui
                             .add(egui::Label::new(text).sense(Sense::click()).selectable(false))
-                            .on_hover_text(format!(
-                                "{} · {} items{}\nDouble-click to rename",
-                                kind_label(l.kind),
-                                l.items,
-                                if active { " · new items go here" } else { "" }
-                            ));
+                            .on_hover_text(if generated {
+                                format!(
+                                    "Generated benchwork · {} boards\nComes from the track; set it up in the Benchwork panel",
+                                    l.items
+                                )
+                            } else {
+                                format!(
+                                    "{} · {} items{}\nDouble-click to rename",
+                                    kind_label(l.kind),
+                                    l.items,
+                                    if active { " · new items go here" } else { "" }
+                                )
+                            });
                         if name.double_clicked() {
                             self.renaming = Some(Renaming::Layer(id, l.name.clone()));
                         } else if name.clicked() {
-                            self.make_active(id, l.kind);
+                            self.pick_layer(id, l.kind, generated);
                         }
                     }
                 }
@@ -790,7 +818,7 @@ impl RailCraftApp {
                 });
             });
             if row.clicked() {
-                self.make_active(id, l.kind);
+                self.pick_layer(id, l.kind, generated);
             }
             let selection: Vec<u64> = self.sel.pieces.iter().copied().collect();
             let selected_shapes: Vec<u64> = self.sel.shapes.iter().copied().collect();
@@ -814,12 +842,13 @@ impl RailCraftApp {
                             app.report(r);
                         }));
                     }
-                } else if ui
-                    .add_enabled(
-                        !selected_shapes.is_empty(),
-                        egui::Button::new("Move selected shapes here"),
-                    )
-                    .clicked()
+                } else if !generated
+                    && ui
+                        .add_enabled(
+                            !selected_shapes.is_empty(),
+                            egui::Button::new("Move selected shapes here"),
+                        )
+                        .clicked()
                 {
                     let shapes = selected_shapes.clone();
                     action = Some(Box::new(move |app, doc| {
@@ -831,7 +860,7 @@ impl RailCraftApp {
                         }
                     }));
                 }
-                if ui.button("Draw new items here").clicked() {
+                if !generated && ui.button("Draw new items here").clicked() {
                     action = Some(Box::new(move |app, _| app.make_active(id, kind)));
                 }
                 ui.separator();
@@ -854,7 +883,7 @@ impl RailCraftApp {
                     }));
                 }
                 ui.separator();
-                if ui.button("Delete layer").clicked() {
+                if !generated && ui.button("Delete layer").clicked() {
                     action = Some(Box::new(move |app, doc| {
                         let r = doc.delete_layer(id, fallback);
                         app.report(r);
@@ -1097,6 +1126,37 @@ impl RailCraftApp {
                     ui.label(weak("Shortest riser"));
                     mm(ui, &mut s.min_riser, 0.0, 200.0);
                     ui.end_row();
+                    ui.label(weak("Trackbed")).on_hover_text(
+                        "Cork underlay under the track. Auto: not under track with its own ballast bed (Märklin C)",
+                    );
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("trackbed")
+                            .width(64.0)
+                            .selected_text(match s.trackbed {
+                                TrackbedMode::Auto => "Auto",
+                                TrackbedMode::On => "On",
+                                TrackbedMode::Off => "Off",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut s.trackbed, TrackbedMode::Auto, "Auto");
+                                ui.selectable_value(&mut s.trackbed, TrackbedMode::On, "On");
+                                ui.selectable_value(&mut s.trackbed, TrackbedMode::Off, "Off");
+                            });
+                        if s.trackbed != TrackbedMode::Off {
+                            ui.add(
+                                egui::DragValue::new(&mut s.trackbed_thickness)
+                                    .suffix(" mm")
+                                    .speed(0.1)
+                                    .range(0.5..=20.0),
+                            );
+                        }
+                    });
+                    ui.end_row();
+                    if s.trackbed != TrackbedMode::Off {
+                        ui.label(weak("Trackbed margin")).on_hover_text("Underlay beyond the track bed, each side");
+                        mm(ui, &mut s.trackbed_margin, 0.0, 50.0);
+                        ui.end_row();
+                    }
                     ui.label(weak("Show"));
                     ui.checkbox(&mut self.canvas.show_benchwork, "on the canvas");
                     ui.end_row();
@@ -1120,6 +1180,9 @@ impl RailCraftApp {
                 grid_drop: Some(s.grid_drop),
                 riser_spacing: Some(s.riser_spacing),
                 min_riser: Some(s.min_riser),
+                trackbed: Some(s.trackbed),
+                trackbed_thickness: Some(s.trackbed_thickness),
+                trackbed_margin: Some(s.trackbed_margin),
             });
             if s.enabled && !before.enabled {
                 self.canvas.show_benchwork = true;
@@ -1188,7 +1251,9 @@ impl RailCraftApp {
                         ui.end_row();
                     }
                     ui.label(&c.part);
-                    let size = if c.kind == BenchPartKind::Riser {
+                    let size = if c.kind == BenchPartKind::Trackbed {
+                        format!("{:.1} m × {:.0}", c.length_mm / 1000.0, c.width_mm)
+                    } else if c.kind == BenchPartKind::Riser {
                         format!("{:.0} high × {:.0}", c.length_mm, c.width_mm)
                     } else if c.kind.is_sheet() {
                         format!("{:.0} × {:.0}", c.length_mm, c.width_mm)

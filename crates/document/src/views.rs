@@ -4,7 +4,9 @@
 //! documented: the doc comments become the JSON schema descriptions.
 //! Colours are "#rrggbb" strings.
 
-use railcraft_core::{BenchPartKind, BenchStyle, BenchworkSettings, LayerKind, ShapeKind, glam::DVec2};
+use railcraft_core::{
+    BenchLayer, BenchPartKind, BenchStyle, BenchworkSettings, LayerKind, ShapeKind, TrackbedMode, glam::DVec2,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -102,8 +104,14 @@ pub struct LayerView {
     pub visible: bool,
     /// Locked layers cannot be edited.
     pub locked: bool,
-    /// Number of pieces (track layers) or shapes (other layers) on it.
+    /// Number of pieces (track layers), shapes (other layers) or generated
+    /// boards on it.
     pub items: usize,
+    /// Set on the layers holding generated benchwork (frame, top, risers,
+    /// roadbed, trackbed): they come and go with the benchwork and can't be
+    /// drawn on or deleted, but can be hidden, locked and moved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generated: Option<BenchLayer>,
 }
 
 /// Changes to a layer; leave out what stays the same.
@@ -369,6 +377,12 @@ pub struct BenchworkChanges {
     pub riser_spacing: Option<f64>,
     /// Shortest riser that can be fixed.
     pub min_riser: Option<f64>,
+    /// Cork underlay: auto (not under track with its own ballast bed, like
+    /// Märklin C), on or off.
+    pub trackbed: Option<TrackbedMode>,
+    pub trackbed_thickness: Option<f64>,
+    /// Underlay beyond the track bed, each side.
+    pub trackbed_margin: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -383,6 +397,8 @@ pub struct ModuleView {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BenchPartView {
     pub kind: BenchPartKind,
+    /// The generated layer it is drawn on.
+    pub layer: BenchLayer,
     /// Module name, e.g. "M1".
     pub module: String,
     /// Footprint in plan, mm.
