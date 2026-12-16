@@ -3167,6 +3167,7 @@ dependencies = [
  "railcraft-document",
  "railcraft-mcp",
  "rfd",
+ "serde_json",
  "tokio",
 ]
 
@@ -3206,6 +3207,7 @@ dependencies = [
  "railcraft-catalog",
  "railcraft-core",
  "railcraft-fileformat",
+ "railcraft-model",
  "schemars",
  "serde",
  "thiserror 2.0.21",
@@ -3232,6 +3234,17 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "railcraft-model"
+version = "0.1.0"
+dependencies = [
+ "geo",
+ "railcraft-core",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

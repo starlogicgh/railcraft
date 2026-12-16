@@ -455,3 +455,17 @@ pub struct BenchworkView {
     /// Plywood needed (bounding boxes), m².
     pub plywood_m2: f64,
 }
+
+/// A written 3D model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelExport {
+    /// The files written (an OBJ comes with its .mtl).
+    pub files: Vec<String>,
+    pub format: railcraft_model::export::ModelFormat,
+    /// What is in it.
+    pub groups: Vec<railcraft_model::ModelGroup>,
+    pub objects: usize,
+    pub triangles: usize,
+    /// Size of the model: x, y (plan) and height, mm.
+    pub size_mm: [f64; 3],
+}

@@ -56,6 +56,7 @@ Tools:
 - Track: `add_piece`, `delete_pieces`, `flip_piece`, `move_pieces_to_layer`
 - Joining ends: `plan_connection` (dry run), `connect_ends`
 - Benchwork: `set_benchwork` (on/off, table or open grid, sizes), `get_benchwork` (modules, cut list, warnings, every board)
+- 3D model: `export_model` (glTF .glb or OBJ, choose frame/top/risers/roadbed/trackbed/track)
 - Heights: `set_piece_heights`, `set_height_rules` (conflicts are listed in `get_layout`)
 - Layers: `create_layer`, `update_layer`, `delete_layer`, `move_layer`
 - Blocks: `create_block`, `update_block`, `delete_block`, `set_pieces_block`

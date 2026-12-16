@@ -8,8 +8,9 @@
 
 use railcraft_document::{
     BenchworkChanges, BenchworkView, BlockChanges, BlockView, ConnectResult, ConnectionPlan, DeleteResult,
-    Document, EndRef, HeightRulesView, LayerChanges, LayerKindView, LayerView, LayoutView, OpError, PartLine,
-    PieceInfo, PieceView, Placement, ShapeGeometry, ShapeStyle, ShapeView, SharedDocument, SystemInfo,
+    Document, EndRef, HeightRulesView, LayerChanges, LayerKindView, LayerView, LayoutView, ModelExport,
+    ModelFormat, ModelGroup, OpError, PartLine, PieceInfo, PieceView, Placement, ShapeGeometry, ShapeStyle,
+    ShapeView, SharedDocument, SystemInfo,
 };
 use rmcp::{
     Json, ServerHandler, ServiceExt,
@@ -237,6 +238,21 @@ pub struct ShapesParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ExportModelParams {
+    /// File to write, e.g. "/Users/me/layout.glb". An OBJ gets an .mtl next to it.
+    pub path: String,
+    /// glb (glTF 2.0 binary, metres, Y up) or obj (millimetres, Y up).
+    /// Default: from the path's extension.
+    pub format: Option<ModelFormat>,
+    /// What to include: frame, top, risers, roadbed, trackbed, track.
+    /// Default: everything.
+    #[serde(default)]
+    pub groups: Vec<ModelGroup>,
+    /// Leave out what is on hidden layers (default true).
+    pub visible_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct GetBenchworkParams {
     /// Also list every board with its outline and heights (long).
     #[serde(default)]
@@ -440,6 +456,22 @@ impl RailCraftServer {
         Parameters(p): Parameters<HeightRulesParams>,
     ) -> ToolResult<HeightRulesView> {
         self.edit(|d| Ok(d.set_height_rules(p.max_grade_percent, p.min_clearance_mm)))
+    }
+
+    #[tool(
+        description = "Write the layout as a 3D model for other programs (Blender, CAD): glTF binary (.glb) or OBJ. Built from the drawing: generated benchwork (frame, table top, risers, roadbed, cork trackbed) and track (bed, sleepers, rails) at their heights. Choose groups to include; hidden layers are left out unless visible_only is false.",
+        annotations(read_only_hint = true)
+    )]
+    async fn export_model(&self, Parameters(p): Parameters<ExportModelParams>) -> ToolResult<ModelExport> {
+        self.with_doc(false, |d| {
+            d.export_model(
+                std::path::Path::new(&p.path),
+                p.format,
+                &p.groups,
+                p.visible_only.unwrap_or(true),
+            )
+        })
+        .map(Json)
     }
 
     #[tool(

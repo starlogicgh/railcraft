@@ -232,6 +232,10 @@ pub struct BenchPart {
     pub thickness: f64,
     /// Track pieces it carries (roadbed and risers).
     pub pieces: Vec<PieceId>,
+    /// Height of the top surface at each outline (and hole) point, for
+    /// boards that follow the track up a ramp. Empty: flat at `z_top`.
+    pub outline_top: Vec<f64>,
+    pub holes_top: Vec<Vec<f64>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -597,6 +601,8 @@ pub fn generate(
                 width: size.x.min(size.y),
                 thickness: t,
                 pieces: Vec::new(),
+                outline_top: Vec::new(),
+                holes_top: Vec::new(),
             });
         }
     }
@@ -659,6 +665,8 @@ pub fn generate(
                     width: w.min(h),
                     thickness: t,
                     pieces,
+                    outline_top: Vec::new(),
+                    holes_top: Vec::new(),
                 });
             }
         }
@@ -714,9 +722,40 @@ pub fn generate(
                     width,
                     thickness: tb,
                     pieces,
+                    outline_top: Vec::new(),
+                    holes_top: Vec::new(),
                 });
             }
         }
+    }
+
+    // Roadbed and trackbed follow the track's height point by point.
+    let carried_by =
+        |p: &BenchPart| -> Vec<&Line> { lines.iter().filter(|l| p.pieces.contains(&l.piece)).collect() };
+    let mut sloped = Vec::new();
+    for (i, p) in out.parts.iter().enumerate() {
+        let lift = match p.kind {
+            BenchPartKind::Roadbed => 0.0,
+            BenchPartKind::Trackbed => tb,
+            _ => continue,
+        };
+        if p.z_top - lift - (p.z_bottom + p.thickness) < 0.5 && p.kind == BenchPartKind::Roadbed {
+            continue; // level
+        }
+        let near = carried_by(p);
+        let top = |v: &DVec2| z0 + height_near(&near, *v) + lift;
+        sloped.push((
+            i,
+            p.outline.iter().map(top).collect::<Vec<_>>(),
+            p.holes
+                .iter()
+                .map(|h| h.iter().map(top).collect())
+                .collect::<Vec<Vec<f64>>>(),
+        ));
+    }
+    for (i, outline, holes) in sloped {
+        out.parts[i].outline_top = outline;
+        out.parts[i].holes_top = holes;
     }
 
     // Risers.
@@ -767,6 +806,8 @@ pub fn generate(
             width: r.width,
             thickness: s.timber_thickness,
             pieces: r.pieces.clone(),
+            outline_top: Vec::new(),
+            holes_top: Vec::new(),
         });
     }
 
@@ -830,6 +871,15 @@ pub fn generate(
         }
     }
     out
+}
+
+/// Track height at the sample nearest to `at`.
+fn height_near(lines: &[&Line], at: DVec2) -> f64 {
+    lines
+        .iter()
+        .flat_map(|l| &l.points)
+        .min_by(|a, b| a.0.distance_squared(at).total_cmp(&b.0.distance_squared(at)))
+        .map_or(0.0, |&(_, h)| h)
 }
 
 fn rect_outline(min: DVec2, max: DVec2) -> Vec<DVec2> {
@@ -911,6 +961,8 @@ fn frame(
         width: s.timber_depth,
         thickness: fw,
         pieces: Vec::new(),
+        outline_top: Vec::new(),
+        holes_top: Vec::new(),
     };
     parts.push(board(BenchPartKind::SideBeam, 0.0, length, 0.0, fw, length));
     parts.push(board(
@@ -978,6 +1030,8 @@ fn frame(
                 width: ls,
                 thickness: ls,
                 pieces: Vec::new(),
+                outline_top: Vec::new(),
+                holes_top: Vec::new(),
             });
         }
     }

@@ -68,6 +68,7 @@ async fn agent_builds_a_siding() {
         "connect_ends",
         "get_benchwork",
         "set_benchwork",
+        "export_model",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}: {names:?}");
     }
@@ -339,6 +340,22 @@ async fn agent_generates_benchwork() {
     .await;
     assert_eq!(drawn.is_error, Some(true));
     assert!(format!("{:?}", drawn.content).contains("generated"));
+
+    // The model, as a file another program can open.
+    let dir = std::env::temp_dir().join(format!("railcraft-mcp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("layout.glb");
+    let model = call(
+        &client,
+        "export_model",
+        json!({"path": path.display().to_string(), "groups": ["frame", "roadbed", "track"]}),
+    )
+    .await;
+    let model = structured(&model);
+    assert_eq!(model["format"], json!("glb"));
+    assert_eq!(model["groups"], json!(["frame", "roadbed", "track"]));
+    assert!(std::fs::read(&path).unwrap().starts_with(b"glTF"));
+    std::fs::remove_dir_all(&dir).ok();
 
     let bad = call(&client, "set_benchwork", json!({"max_module_width": 5000})).await;
     assert_eq!(bad.is_error, Some(true));

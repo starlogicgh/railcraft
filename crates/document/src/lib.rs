@@ -16,6 +16,9 @@ use railcraft_core::{
     heights, joined_to, snap::free_connectors,
 };
 use railcraft_fileformat::{DesignFile, FileError};
+pub use railcraft_model::export::ModelFormat;
+pub use railcraft_model::{ModelGroup, Scene};
+use railcraft_model::{ModelInput, TrackLook, export};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -93,6 +96,8 @@ pub enum OpError {
     InvalidShape(String),
     #[error("invalid benchwork setting: {0}")]
     InvalidSetting(String),
+    #[error("{0}")]
+    Export(String),
     #[error("the layout has never been saved: give a path")]
     NoPath,
     #[error(transparent)]
@@ -1265,6 +1270,98 @@ impl Document {
     }
 
     /// Save to `path`, or to the file it was last saved to. Returns the path.
+    /// The 3D model: generated benchwork and track. `groups` chooses what
+    /// goes in (empty: everything); `visible_only` leaves out hidden layers.
+    pub fn model(&self, groups: &[ModelGroup], visible_only: bool) -> Scene {
+        let settings = self.layout.benchwork;
+        let systems = &self.systems;
+        let look = |p: &PlacedPiece| {
+            let system = p.article.split_once('/').map_or("", |(s, _)| s);
+            let sys = systems.iter().find(|s| s.id == system);
+            let gauge = sys.map_or(16.5, |s| s.gauge);
+            let ballasted = sys.is_some_and(|s| s.ballasted);
+            let cork = settings.enabled
+                && match settings.trackbed {
+                    railcraft_core::TrackbedMode::On => true,
+                    railcraft_core::TrackbedMode::Off => false,
+                    railcraft_core::TrackbedMode::Auto => !ballasted,
+                };
+            TrackLook {
+                gauge,
+                bed_width: gauge * 2.4,
+                ballasted,
+                underlay: if cork { settings.trackbed_thickness } else { 0.0 },
+            }
+        };
+        railcraft_model::build(
+            &ModelInput {
+                layout: &self.layout,
+                heights: &self.report,
+                benchwork: &self.bench,
+                track: &look,
+            },
+            groups,
+            visible_only,
+        )
+    }
+
+    /// Write the 3D model to a file for other programs: glTF binary (.glb)
+    /// or OBJ (.obj, with an .mtl next to it). `format` defaults to the
+    /// path's extension.
+    pub fn export_model(
+        &self,
+        path: &Path,
+        format: Option<ModelFormat>,
+        groups: &[ModelGroup],
+        visible_only: bool,
+    ) -> Result<ModelExport, OpError> {
+        let format = format
+            .or_else(|| {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .and_then(ModelFormat::from_extension)
+            })
+            .ok_or_else(|| {
+                OpError::Export("give format glb or obj, or a path ending in .glb or .obj".into())
+            })?;
+        let path = path.with_extension(format.extension());
+        let scene = self.model(groups, visible_only);
+        if scene.objects.is_empty() {
+            return Err(OpError::Export(
+                "nothing to export: no track, or the chosen groups are empty or hidden (benchwork is generated only when switched on with set_benchwork)".into(),
+            ));
+        }
+        let io = |e: std::io::Error| OpError::Export(format!("could not write {}: {e}", path.display()));
+        let mut files = vec![path.display().to_string()];
+        match format {
+            ModelFormat::Glb => std::fs::write(&path, export::to_glb(&scene)).map_err(io)?,
+            ModelFormat::Obj => {
+                let mtl = path.with_extension("mtl");
+                let mtl_name = mtl
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("layout.mtl")
+                    .to_owned();
+                let (obj, materials) = export::to_obj(&scene, &mtl_name);
+                std::fs::write(&path, obj).map_err(io)?;
+                std::fs::write(&mtl, materials).map_err(io)?;
+                files.push(mtl.display().to_string());
+            }
+        }
+        let (lo, hi) = scene.bounds().unwrap_or_default();
+        let mut groups: Vec<ModelGroup> = scene.objects.iter().map(|o| o.group).collect();
+        groups.sort();
+        groups.dedup();
+        Ok(ModelExport {
+            files,
+            format,
+            groups,
+            objects: scene.objects.len(),
+            triangles: scene.triangle_count(),
+            size_mm: [0, 1, 2].map(|k| round((hi[k] - lo[k]) as f64)),
+        })
+    }
+
     pub fn save(&mut self, path: Option<&Path>) -> Result<String, OpError> {
         let path = path
             .map(Path::to_path_buf)

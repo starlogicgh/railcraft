@@ -3,6 +3,7 @@ mod icons;
 mod panels;
 mod selection;
 mod theme;
+mod view3d;
 
 use canvas::{CanvasEvent, CanvasState, ColorMode, Tool};
 use eframe::egui::{self, Margin, RichText};
@@ -40,10 +41,19 @@ enum McpStatus {
 
 /// File actions run after the frame, outside the document lock, because
 /// the file dialog blocks and agents must not wait on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileAction {
     Open,
     Save,
     SaveAs,
+    ExportModel,
+}
+
+/// What the central area shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Plan,
+    ThreeD,
 }
 
 /// The panels of the right-hand dock. They come in two tab groups:
@@ -152,6 +162,10 @@ struct RailCraftApp {
     /// The planned connection between the two selected ends, kept until
     /// the ends or the document change: (from, to, revision) and the plan.
     plan: Option<(PlanKey, Result<ConnectionPlan, String>)>,
+    view_mode: ViewMode,
+    view3d: view3d::View3d,
+    /// The GPU, for the 3D view (none when running without wgpu).
+    render_state: Option<eframe::egui_wgpu::RenderState>,
     /// Size of the canvas last frame, for Fit.
     canvas_size: Option<egui::Vec2>,
     mcp: Arc<Mutex<McpStatus>>,
@@ -184,6 +198,9 @@ impl RailCraftApp {
             renaming: None,
             canvas_size: None,
             plan: None,
+            view_mode: ViewMode::Plan,
+            view3d: view3d::View3d::default(),
+            render_state: cc.wgpu_render_state.clone(),
             mcp,
             message: None,
             pending: None,
@@ -443,6 +460,7 @@ impl RailCraftApp {
                 plain(egui::Key::P),
                 plain(egui::Key::L),
                 plain(egui::Key::T),
+                plain(egui::Key::Num3),
             ]
         });
         let [
@@ -462,7 +480,11 @@ impl RailCraftApp {
             p,
             l,
             t,
+            three_d,
         ] = keys;
+        if three_d {
+            self.toggle_3d();
+        }
         if delete {
             self.delete_selected(doc);
         }
@@ -534,6 +556,10 @@ impl RailCraftApp {
                 if ui.button("Save as…").clicked() {
                     self.pending = Some(FileAction::SaveAs);
                 }
+                ui.separator();
+                if ui.button("Export 3D model…").clicked() {
+                    self.pending = Some(FileAction::ExportModel);
+                }
             });
             ui.menu_button("Edit", |ui| {
                 let has_sel = !self.sel.is_empty();
@@ -569,6 +595,9 @@ impl RailCraftApp {
                 }
             });
             ui.menu_button("View", |ui| {
+                ui.radio_value(&mut self.view_mode, ViewMode::Plan, "Plan                3");
+                ui.radio_value(&mut self.view_mode, ViewMode::ThreeD, "3D model         3");
+                ui.separator();
                 for mode in ColorMode::ALL {
                     ui.radio_value(
                         &mut self.canvas.color_mode,
@@ -660,6 +689,15 @@ impl RailCraftApp {
     /// and selection allow on the left, view options on the right.
     fn options_bar(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
         ui.horizontal_centered(|ui| {
+            ui.selectable_value(&mut self.view_mode, ViewMode::Plan, "Plan")
+                .on_hover_text("The track plan (3)");
+            ui.selectable_value(&mut self.view_mode, ViewMode::ThreeD, "3D")
+                .on_hover_text("Look around the model (3)");
+            ui.separator();
+            if self.view_mode == ViewMode::ThreeD {
+                self.options_3d(ui);
+                return;
+            }
             match self.canvas.tool {
                 Tool::Select if self.sel.other_end.is_some() => {
                     let plan = self.connection_plan(doc).cloned();
@@ -889,11 +927,41 @@ impl RailCraftApp {
     fn run_file_action(&mut self, action: FileAction) {
         let dialog = || rfd::FileDialog::new().add_filter("RailCraft layout", &["railcraft"]);
         let current_path = self.lock().path().map(PathBuf::from);
+        if action == FileAction::ExportModel {
+            let name = current_path
+                .as_deref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("layout")
+                .to_owned();
+            let mut d = rfd::FileDialog::new()
+                .add_filter("glTF binary (Blender, viewers)", &["glb"])
+                .add_filter("OBJ (most CAD programs)", &["obj"])
+                .set_file_name(format!("{name}.glb"));
+            if let Some(dir) = current_path.as_deref().and_then(|p| p.parent()) {
+                d = d.set_directory(dir);
+            }
+            let Some(path) = d.save_file() else {
+                return;
+            };
+            let (groups, visible_only) = (self.view3d.groups.clone(), self.view3d.visible_only);
+            let result = self.lock().export_model(&path, None, &groups, visible_only);
+            if let Some(r) = self.report(result) {
+                self.message = Some(format!(
+                    "Exported {} objects ({} triangles) to {}",
+                    r.objects,
+                    r.triangles,
+                    r.files.join(" and ")
+                ));
+            }
+            return;
+        }
         let result = match action {
             FileAction::Open => match dialog().pick_file() {
                 Some(path) => self.lock().open(&path).map(|_| ()),
                 None => return,
             },
+            FileAction::ExportModel => return,
             FileAction::Save if current_path.is_some() => self.lock().save(None).map(|_| ()),
             FileAction::Save | FileAction::SaveAs => {
                 let mut d = dialog().set_file_name("layout.railcraft");
@@ -910,6 +978,54 @@ impl RailCraftApp {
         if matches!(action, FileAction::Open) {
             self.sel.clear();
         }
+    }
+
+    fn toggle_3d(&mut self) {
+        self.view_mode = match self.view_mode {
+            ViewMode::Plan => ViewMode::ThreeD,
+            ViewMode::ThreeD => ViewMode::Plan,
+        };
+    }
+
+    /// Options for the 3D view: what to show (and export), fit, export.
+    fn options_3d(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Show").color(theme::TEXT_WEAK));
+        for group in railcraft_document::ModelGroup::ALL {
+            let mut on = self.view3d.groups.contains(&group);
+            if ui.toggle_value(&mut on, group.name()).changed() {
+                if on {
+                    self.view3d.groups.push(group);
+                    self.view3d.groups.sort();
+                } else {
+                    self.view3d.groups.retain(|g| *g != group);
+                }
+            }
+        }
+        ui.separator();
+        let mut hidden = !self.view3d.visible_only;
+        if ui
+            .checkbox(&mut hidden, "Hidden layers too")
+            .on_hover_text("Also show (and export) what is on hidden layers")
+            .changed()
+        {
+            self.view3d.visible_only = !hidden;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .button("Export…")
+                .on_hover_text("Save what is shown as a 3D file: glTF (.glb) or OBJ")
+                .clicked()
+            {
+                self.pending = Some(FileAction::ExportModel);
+            }
+            if ui
+                .button("Fit")
+                .on_hover_text("Look at the whole model (double-click)")
+                .clicked()
+            {
+                self.view3d.fit();
+            }
+        });
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Document> {
@@ -986,6 +1102,15 @@ impl eframe::App for RailCraftApp {
         let events = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::CANVAS))
             .show(ui, |ui| {
+                if self.view_mode == ViewMode::ThreeD {
+                    match &self.render_state {
+                        Some(rs) => self.view3d.show(ui, &doc, rs),
+                        None => {
+                            ui.centered_and_justified(|ui| ui.label("The 3D view needs a GPU (wgpu)."));
+                        }
+                    }
+                    return Vec::new();
+                }
                 self.canvas_size = Some(ui.available_size());
                 canvas::show(ui, &mut self.canvas, &doc, &self.sel, gauge, &preview)
             })

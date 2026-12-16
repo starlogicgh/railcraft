@@ -14,6 +14,7 @@ railcraft-catalog = { path = "crates/catalog" }
 railcraft-fileformat = { path = "crates/fileformat" }
 railcraft-document = { path = "crates/document" }
 railcraft-mcp = { path = "crates/mcp" }
+railcraft-model = { path = "crates/model" }
 
 eframe = "0.38"
 glam = { version = "0.34", features = ["serde"] }

@@ -515,3 +515,42 @@ fn text_labels_default_to_an_above_track_layer() {
     let layer = doc.layout().layer(railcraft_core::LayerId(label.layer)).unwrap();
     assert_eq!(layer.name, "Scenery");
 }
+
+#[test]
+fn exports_the_model() {
+    let mut doc = Document::new();
+    let mut last = add(&mut doc, "marklin-c", "24188", None);
+    for _ in 0..3 {
+        last = add(&mut doc, "marklin-c", "24188", end(last.id, 1));
+    }
+    let dir = std::env::temp_dir().join(format!("railcraft-model-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Without benchwork: just the track.
+    let glb = doc.export_model(&dir.join("track.glb"), None, &[], true).unwrap();
+    assert_eq!(glb.groups, [ModelGroup::Track]);
+    assert!(std::fs::read(&glb.files[0]).unwrap().starts_with(b"glTF"));
+
+    doc.set_benchwork(BenchworkChanges {
+        enabled: Some(true),
+        ..Default::default()
+    })
+    .unwrap();
+    let obj = doc
+        .export_model(
+            &dir.join("bench"),
+            Some(ModelFormat::Obj),
+            &[ModelGroup::Frame, ModelGroup::Top],
+            true,
+        )
+        .unwrap();
+    assert_eq!(obj.groups, [ModelGroup::Frame, ModelGroup::Top]);
+    assert_eq!(obj.files.len(), 2, "obj and mtl");
+    assert!(obj.size_mm[2] > 900.0, "legs to the table top: {:?}", obj.size_mm);
+
+    assert!(matches!(
+        doc.export_model(&dir.join("x.stl"), None, &[], true),
+        Err(OpError::Export(_))
+    ));
+    std::fs::remove_dir_all(&dir).ok();
+}
