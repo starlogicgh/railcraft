@@ -1,0 +1,16 @@
+[package]
+name = "railcraft-fileformat"
+description = "Design file and train library file formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+railcraft-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
