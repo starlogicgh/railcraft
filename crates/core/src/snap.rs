@@ -37,6 +37,65 @@ pub fn free_connectors(layout: &Layout) -> Vec<(PieceId, usize, Connector)> {
         .collect()
 }
 
+/// Add a piece joined by its connector 0 to an open track end.
+///
+/// `target` picks the open end: a specific `(piece, connector)`, or `None`
+/// for the most recently added open end. On an empty layout (or if the
+/// requested end is not open) the piece is placed at the origin.
+pub fn attach_piece(
+    layout: &mut Layout,
+    article: impl Into<String>,
+    geometry: PieceGeometry,
+    target: Option<(PieceId, Option<usize>)>,
+) -> PieceId {
+    let free = free_connectors(layout);
+    let end = match target {
+        Some((piece, connector)) => free
+            .iter()
+            .find(|(id, idx, _)| *id == piece && connector.is_none_or(|c| c == *idx)),
+        None => free.last(),
+    };
+    let pose = match end {
+        Some(&(_, _, c)) => pose_for_connection(geometry.connectors()[0], c),
+        None => Pose::IDENTITY,
+    };
+    layout.add_piece(article, geometry, pose)
+}
+
+/// Re-attach a piece by its next connector, at the same place.
+///
+/// The piece stays joined where it was (at its first connector that touches
+/// another piece, or at connector 0 if it is on its own), but is turned so
+/// that the following connector sits there. For a curve this swaps left and
+/// right; for a turnout it cycles through its ends.
+pub fn flip_piece(layout: &mut Layout, id: PieceId) -> bool {
+    let Some(piece) = layout.piece(id) else {
+        return false;
+    };
+    let world = piece.world_connectors();
+    let local = piece.geometry.connectors();
+    let others: Vec<Connector> = layout
+        .pieces
+        .iter()
+        .filter(|p| p.id != id)
+        .flat_map(|p| p.world_connectors())
+        .collect();
+    let anchor = world
+        .iter()
+        .position(|c| others.iter().any(|o| o.pos.distance(c.pos) < JOIN_TOLERANCE))
+        .unwrap_or(0);
+    let next = (anchor + 1) % local.len();
+    // The neighbour's connector faces the opposite way to ours.
+    let pose = pose_for_connection(local[next], world[anchor].reversed());
+    match layout.piece_mut(id) {
+        Some(p) => {
+            p.pose = pose;
+            true
+        }
+        None => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SnapCandidate {
     /// Where the dragged piece should be placed.
@@ -111,5 +170,38 @@ mod tests {
         // The next piece would sit exactly where the first one started.
         assert!(pose.pos.length() < 1e-6, "circle did not close: {:?}", pose);
         assert!(free_connectors(&layout).is_empty());
+    }
+
+    #[test]
+    fn flipping_a_curve_turns_it_the_other_way() {
+        let mut layout = Layout::new("flip");
+        let straight = PieceGeometry::Straight { length: 100.0 };
+        let curve = PieceGeometry::Curve {
+            radius: 360.0,
+            angle: PI / 6.0,
+        };
+        layout.add_piece("s", straight, Pose::IDENTITY);
+        let end = layout.pieces[0].world_connectors()[1];
+        let id = layout.add_piece(
+            "c",
+            curve.clone(),
+            pose_for_connection(curve.connectors()[0], end),
+        );
+        let far_end = |l: &Layout| {
+            l.piece(id)
+                .unwrap()
+                .world_connectors()
+                .into_iter()
+                .find(|c| c.pos.distance(DVec2::new(100.0, 0.0)) > 1.0)
+                .unwrap()
+        };
+        assert!(far_end(&layout).pos.y > 0.0, "starts turning left");
+
+        assert!(flip_piece(&mut layout, id));
+        assert!(far_end(&layout).pos.y < 0.0, "now turns right");
+        assert_eq!(free_connectors(&layout).len(), 2, "still joined to the straight");
+
+        flip_piece(&mut layout, id);
+        assert!(far_end(&layout).pos.y > 0.0, "flipping twice restores it");
     }
 }

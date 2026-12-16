@@ -5,6 +5,8 @@ Model railroad design and train control in one application, for macOS, Linux and
 - **Designer**: drag-and-drop sectional track, snapping, heights, landscape and a 3D view.
 - **Train library**: locomotives, decoders, speed profiles.
 - **Controller**: drives trains automatically using the blocks, turnouts and signals from the design.
+- **Built-in MCP server**: AI agents can design layouts and run trains with the same
+  capabilities as a human operator.
 
 ## Workspace
 

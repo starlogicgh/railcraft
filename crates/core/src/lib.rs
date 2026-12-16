@@ -7,6 +7,8 @@ pub mod geometry;
 pub mod layout;
 pub mod snap;
 
-pub use geometry::{Connector, PieceGeometry, Pose};
+pub use glam;
+
+pub use geometry::{Connector, PieceGeometry, Pose, Segment, Slips, TrackPath};
 pub use layout::{Layout, PieceId, PlacedPiece};
-pub use snap::{SnapCandidate, find_snap, pose_for_connection};
+pub use snap::{SnapCandidate, attach_piece, find_snap, flip_piece, pose_for_connection};

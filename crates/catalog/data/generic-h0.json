@@ -1,0 +1,15 @@
+{
+  "id": "generic-h0",
+  "name": "Generic H0",
+  "manufacturer": "Generic",
+  "gauge": 16.5,
+  "pieces": [
+    { "article": "G1", "name": "Straight 180 mm", "shape": { "kind": "straight", "length": 180.0 } },
+    { "article": "G2", "name": "Straight 90 mm", "shape": { "kind": "straight", "length": 90.0 } },
+    { "article": "G4", "name": "Straight 45 mm", "shape": { "kind": "straight", "length": 45.0 } },
+    { "article": "R1-30", "name": "Curve R360 30°", "shape": { "kind": "curve", "radius": 360.0, "angle": 30.0 } },
+    { "article": "R1-15", "name": "Curve R360 15°", "shape": { "kind": "curve", "radius": 360.0, "angle": 15.0 } },
+    { "article": "W-L", "name": "Turnout left", "shape": { "kind": "turnout", "routes": [[{ "straight": 180.0 }], [{ "arc": [437.5, 24.3] }]] } },
+    { "article": "W-R", "name": "Turnout right", "shape": { "kind": "turnout", "routes": [[{ "straight": 180.0 }], [{ "arc": [437.5, -24.3] }]] } }
+  ]
+}
