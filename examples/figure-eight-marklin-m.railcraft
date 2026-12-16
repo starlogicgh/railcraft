@@ -1,0 +1,912 @@
+{
+  "format_version": 4,
+  "layout": {
+    "name": "Figure eight (Märklin M)",
+    "pieces": [
+      {
+        "id": 4,
+        "article": "marklin-m/5106",
+        "geometry": {
+          "kind": "straight",
+          "length": 180.0
+        },
+        "pose": {
+          "pos": [
+            0.0,
+            0.0
+          ],
+          "heading": 0.5235987755982987
+        },
+        "layer": 2,
+        "block": null,
+        "height": 90.0,
+        "support": "none"
+      },
+      {
+        "id": 5,
+        "article": "marklin-m/5106",
+        "geometry": {
+          "kind": "straight",
+          "length": 180.0
+        },
+        "pose": {
+          "pos": [
+            155.88457268119896,
+            89.99999999999997
+          ],
+          "heading": 0.5235987755982987
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 6,
+        "article": "marklin-m/5106",
+        "geometry": {
+          "kind": "straight",
+          "length": 180.0
+        },
+        "pose": {
+          "pos": [
+            311.7691453623979,
+            179.99999999999994
+          ],
+          "heading": 0.5235987755982987
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 7,
+        "article": "marklin-m/5106",
+        "geometry": {
+          "kind": "straight",
+          "length": 180.0
+        },
+        "pose": {
+          "pos": [
+            467.6537180435969,
+            269.9999999999999
+          ],
+          "heading": 0.5235987755982987
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 8,
+        "article": "marklin-m/5110",
+        "geometry": {
+          "kind": "straight",
+          "length": 22.5
+        },
+        "pose": {
+          "pos": [
+            623.5382907247958,
+            359.9999999999999
+          ],
+          "heading": 0.5235987755982987
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 9,
+        "article": "marklin-m/5210",
+        "geometry": {
+          "kind": "straight",
+          "length": 16.0
+        },
+        "pose": {
+          "pos": [
+            643.0238623099457,
+            371.2499999999999
+          ],
+          "heading": 0.5235987755982987
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 10,
+        "article": "marklin-m/5200",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.5235987755982988
+        },
+        "pose": {
+          "pos": [
+            875.5802687704967,
+            437.85048838468634
+          ],
+          "heading": 3.141592653589793
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 11,
+        "article": "marklin-m/5200",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.5235987755982988
+        },
+        "pose": {
+          "pos": [
+            1094.2802687704966,
+            379.24999999999983
+          ],
+          "heading": 2.6179938779914944
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 12,
+        "article": "marklin-m/5200",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.5235987755982988
+        },
+        "pose": {
+          "pos": [
+            1254.3797803858101,
+            219.1504883846865
+          ],
+          "heading": 2.094395102393196
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 13,
+        "article": "marklin-m/5200",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.5235987755982988
+        },
+        "pose": {
+          "pos": [
+            1312.9802687704969,
+            0.4504883846866221
+          ],
+          "heading": 1.570796326794898
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 14,
+        "article": "marklin-m/5200",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.5235987755982988
+        },
+        "pose": {
+          "pos": [
+            1254.3797803858108,
+            -218.24951161531342
+          ],
+          "heading": 1.0471975511965996
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 15,
+        "article": "marklin-m/5200",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.5235987755982988
+        },
+        "pose": {
+          "pos": [
+            1094.2802687704977,
+            -378.34902323062727
+          ],
+          "heading": 0.5235987755983013
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 16,
+        "article": "marklin-m/5200",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.5235987755982988
+        },
+        "pose": {
+          "pos": [
+            875.5802687704979,
+            -436.94951161531435
+          ],
+          "heading": 2.55351295663786e-15
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 17,
+        "article": "marklin-m/5200",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.5235987755982988
+        },
+        "pose": {
+          "pos": [
+            656.8802687704978,
+            -378.3490232306284
+          ],
+          "heading": -0.5235987755982962
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 18,
+        "article": "marklin-m/5210",
+        "geometry": {
+          "kind": "straight",
+          "length": 16.0
+        },
+        "pose": {
+          "pos": [
+            656.8802687704978,
+            -378.3490232306284
+          ],
+          "heading": 2.6179938779914966
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 19,
+        "article": "marklin-m/5110",
+        "geometry": {
+          "kind": "straight",
+          "length": 22.5
+        },
+        "pose": {
+          "pos": [
+            643.0238623099467,
+            -370.34902323062846
+          ],
+          "heading": 2.6179938779914966
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 20,
+        "article": "marklin-m/5106",
+        "geometry": {
+          "kind": "straight",
+          "length": 180.0
+        },
+        "pose": {
+          "pos": [
+            623.5382907247969,
+            -359.0990232306285
+          ],
+          "heading": 2.6179938779914966
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 21,
+        "article": "marklin-m/5106",
+        "geometry": {
+          "kind": "straight",
+          "length": 180.0
+        },
+        "pose": {
+          "pos": [
+            467.6537180435977,
+            -269.09902323062886
+          ],
+          "heading": 2.6179938779914966
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 22,
+        "article": "marklin-m/5106",
+        "geometry": {
+          "kind": "straight",
+          "length": 180.0
+        },
+        "pose": {
+          "pos": [
+            311.7691453623985,
+            -179.0990232306292
+          ],
+          "heading": 2.6179938779914966
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 23,
+        "article": "marklin-m/5107",
+        "geometry": {
+          "kind": "straight",
+          "length": 90.0
+        },
+        "pose": {
+          "pos": [
+            155.88457268119933,
+            -89.09902323062956
+          ],
+          "heading": 2.6179938779914966
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 24,
+        "article": "marklin-m/5106",
+        "geometry": {
+          "kind": "straight",
+          "length": 180.0
+        },
+        "pose": {
+          "pos": [
+            77.94228634059975,
+            -44.09902323062973
+          ],
+          "heading": 2.6179938779914966
+        },
+        "layer": 2,
+        "block": null,
+        "height": 0.0
+      },
+      {
+        "id": 25,
+        "article": "marklin-m/5107",
+        "geometry": {
+          "kind": "straight",
+          "length": 90.0
+        },
+        "pose": {
+          "pos": [
+            -77.94228634059941,
+            45.90097676936991
+          ],
+          "heading": 2.6179938779914966
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 26,
+        "article": "marklin-m/5106",
+        "geometry": {
+          "kind": "straight",
+          "length": 180.0
+        },
+        "pose": {
+          "pos": [
+            -155.884572681199,
+            90.90097676936973
+          ],
+          "heading": 2.6179938779914966
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 27,
+        "article": "marklin-m/5106",
+        "geometry": {
+          "kind": "straight",
+          "length": 180.0
+        },
+        "pose": {
+          "pos": [
+            -311.76914536239815,
+            180.90097676936938
+          ],
+          "heading": 2.6179938779914966
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 28,
+        "article": "marklin-m/5106",
+        "geometry": {
+          "kind": "straight",
+          "length": 180.0
+        },
+        "pose": {
+          "pos": [
+            -467.65371804359734,
+            270.90097676936904
+          ],
+          "heading": 2.6179938779914966
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 29,
+        "article": "marklin-m/5110",
+        "geometry": {
+          "kind": "straight",
+          "length": 22.5
+        },
+        "pose": {
+          "pos": [
+            -623.5382907247965,
+            360.9009767693687
+          ],
+          "heading": 2.6179938779914966
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 30,
+        "article": "marklin-m/5210",
+        "geometry": {
+          "kind": "straight",
+          "length": 16.0
+        },
+        "pose": {
+          "pos": [
+            -643.0238623099464,
+            372.15097676936864
+          ],
+          "heading": 2.6179938779914966
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 31,
+        "article": "marklin-m/5200",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.5235987755982988
+        },
+        "pose": {
+          "pos": [
+            -656.8802687704974,
+            380.1509767693686
+          ],
+          "heading": 2.6179938779914966
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 32,
+        "article": "marklin-m/5200",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.5235987755982988
+        },
+        "pose": {
+          "pos": [
+            -875.5802687704975,
+            438.75146515405464
+          ],
+          "heading": -3.141592653589791
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 33,
+        "article": "marklin-m/5200",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.5235987755982988
+        },
+        "pose": {
+          "pos": [
+            -1094.2802687704973,
+            380.1509767693676
+          ],
+          "heading": -2.617993877991492
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 34,
+        "article": "marklin-m/5200",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.5235987755982988
+        },
+        "pose": {
+          "pos": [
+            -1254.3797803858104,
+            220.05146515405386
+          ],
+          "heading": -2.0943951023931935
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 35,
+        "article": "marklin-m/5200",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.5235987755982988
+        },
+        "pose": {
+          "pos": [
+            -1312.9802687704964,
+            1.3514651540538125
+          ],
+          "heading": -1.5707963267948948
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 36,
+        "article": "marklin-m/5200",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.5235987755982988
+        },
+        "pose": {
+          "pos": [
+            -1254.3797803858095,
+            -217.34853484594603
+          ],
+          "heading": -1.047197551196596
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 45,
+        "article": "marklin-m/5206",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.42382353824953906
+        },
+        "pose": {
+          "pos": [
+            -1094.2802687704957,
+            -377.4480464612592
+          ],
+          "heading": -0.5235987755982974
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 46,
+        "article": "marklin-m/5206",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.42382353824953906
+        },
+        "pose": {
+          "pos": [
+            -919.1495840724206,
+            -433.8731604866845
+          ],
+          "heading": -0.09977523734875815
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 47,
+        "article": "marklin-m/5208",
+        "geometry": {
+          "kind": "straight",
+          "length": 8.0
+        },
+        "pose": {
+          "pos": [
+            -736.3091506139613,
+            -413.28369453145547
+          ],
+          "heading": 0.32404830090078107
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 48,
+        "article": "marklin-m/5205",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.09977523734875984
+        },
+        "pose": {
+          "pos": [
+            -728.7255171492058,
+            -410.73644042708355
+          ],
+          "heading": 0.32404830090078107
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 49,
+        "article": "marklin-m/5205",
+        "geometry": {
+          "kind": "curve",
+          "radius": 437.4,
+          "angle": 0.09977523734875984
+        },
+        "pose": {
+          "pos": [
+            -688.1164563623317,
+            -394.80152054998786
+          ],
+          "heading": 0.423823538249541
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 50,
+        "article": "marklin-m/5106",
+        "geometry": {
+          "kind": "straight",
+          "length": 180.0
+        },
+        "pose": {
+          "pos": [
+            -649.2966353057402,
+            -374.9007923568866
+          ],
+          "heading": 0.5235987755983009
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 51,
+        "article": "marklin-m/5106",
+        "geometry": {
+          "kind": "straight",
+          "length": 180.0
+        },
+        "pose": {
+          "pos": [
+            -493.4120626245415,
+            -284.9007923568863
+          ],
+          "heading": 0.5235987755983009
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 52,
+        "article": "marklin-m/5106",
+        "geometry": {
+          "kind": "straight",
+          "length": 180.0
+        },
+        "pose": {
+          "pos": [
+            -337.52748994334274,
+            -194.900792356886
+          ],
+          "heading": 0.5235987755983009
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 53,
+        "article": "marklin-m/5129",
+        "geometry": {
+          "kind": "straight",
+          "length": 70.0
+        },
+        "pose": {
+          "pos": [
+            -181.64291726214398,
+            -104.90079235688569
+          ],
+          "heading": 0.5235987755983009
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 54,
+        "article": "marklin-m/5129",
+        "geometry": {
+          "kind": "straight",
+          "length": 70.0
+        },
+        "pose": {
+          "pos": [
+            -121.02113899723335,
+            -69.90079235688556
+          ],
+          "heading": 0.5235987755983009
+        },
+        "layer": 2,
+        "block": null,
+        "height": null
+      },
+      {
+        "id": 55,
+        "article": "marklin-m/5129",
+        "geometry": {
+          "kind": "straight",
+          "length": 70.0
+        },
+        "pose": {
+          "pos": [
+            -60.39936073232272,
+            -34.90079235688543
+          ],
+          "heading": 0.5235987755983009
+        },
+        "layer": 2,
+        "block": null,
+        "height": 90.0,
+        "support": "none"
+      }
+    ],
+    "layers": [
+      {
+        "id": 56,
+        "name": "Frame",
+        "kind": "below",
+        "color": "#967048",
+        "visible": true,
+        "locked": false,
+        "generated": "frame"
+      },
+      {
+        "id": 57,
+        "name": "Risers",
+        "kind": "below",
+        "color": "#e08a30",
+        "visible": true,
+        "locked": false,
+        "generated": "risers"
+      },
+      {
+        "id": 58,
+        "name": "Roadbed",
+        "kind": "below",
+        "color": "#d8b070",
+        "visible": true,
+        "locked": false,
+        "generated": "roadbed"
+      },
+      {
+        "id": 59,
+        "name": "Trackbed",
+        "kind": "below",
+        "color": "#b07856",
+        "visible": true,
+        "locked": false,
+        "generated": "trackbed"
+      },
+      {
+        "id": 1,
+        "name": "Base drawings",
+        "kind": "below",
+        "color": "#8b6b4a",
+        "visible": true,
+        "locked": false
+      },
+      {
+        "id": 2,
+        "name": "Track",
+        "kind": "track",
+        "color": "#78828e",
+        "visible": true,
+        "locked": false
+      },
+      {
+        "id": 3,
+        "name": "Scenery",
+        "kind": "above",
+        "color": "#5a8f4e",
+        "visible": true,
+        "locked": false
+      }
+    ],
+    "blocks": [],
+    "shapes": [],
+    "height_rules": {
+      "max_grade_percent": 3.0,
+      "min_clearance": 80.0
+    },
+    "benchwork": {
+      "enabled": true,
+      "style": "open_grid",
+      "top_height": 1000.0,
+      "margin": 100.0,
+      "max_module_length": 1200.0,
+      "max_module_width": 600.0,
+      "timber_thickness": 18.0,
+      "timber_depth": 70.0,
+      "joist_spacing": 400.0,
+      "leg_size": 44.0,
+      "leg_spacing": 1200.0,
+      "sheet_thickness": 12.0,
+      "roadbed_margin": 15.0,
+      "roadbed_width": null,
+      "grid_drop": 100.0,
+      "riser_spacing": 300.0,
+      "min_riser": 20.0,
+      "trackbed": "auto",
+      "trackbed_thickness": 3.0,
+      "trackbed_margin": 5.0,
+      "trackbed_width": null
+    },
+    "next_id": 60
+  }
+}

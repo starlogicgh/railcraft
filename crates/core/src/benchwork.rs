@@ -396,6 +396,18 @@ struct Line {
     points: Vec<(DVec2, f64)>,
 }
 
+impl Line {
+    fn length(&self) -> f64 {
+        self.points.windows(2).map(|w| w[0].0.distance(w[1].0)).sum()
+    }
+}
+
+/// Level track: under 0.5 mm rise and flatter than 0.1 %. A short piece on
+/// a grade rises less than 0.5 mm but belongs with the graded track.
+fn is_level(lo: f64, hi: f64, length: f64) -> bool {
+    hi - lo < 0.5 && hi - lo <= length.max(1.0) * 0.001
+}
+
 /// What the generator needs to know about a piece's track system.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrackInfo {
@@ -651,7 +663,8 @@ pub fn generate(
             lo = lo.min(h);
             hi = hi.max(h);
         }
-        let key = (hi - lo < 0.5).then(|| lo.round() as i64);
+        let length: f64 = ls.iter().map(|l| l.length()).sum();
+        let key = is_level(lo, hi, length).then(|| lo.round() as i64);
         groups.entry(key).or_default().extend(ls.iter().copied());
     }
     for group in groups.values() {
@@ -706,7 +719,7 @@ pub fn generate(
             .iter()
             .fold((f64::MAX, f64::MIN), |(a, b), &(_, h)| (a.min(h), b.max(h)));
         cork_groups
-            .entry((hi - lo < 0.5).then(|| lo.round() as i64))
+            .entry(is_level(lo, hi, l.length()).then(|| lo.round() as i64))
             .or_default()
             .push(l);
     }
@@ -1219,6 +1232,36 @@ mod tests {
         assert!(count(BenchPartKind::Leg) >= 6, "legs shared at the joint");
         assert_eq!(count(BenchPartKind::Roadbed), 0, "flat track sits on the table");
         assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+    }
+
+    #[test]
+    fn a_short_piece_on_a_grade_shares_the_graded_roadbed() {
+        // 180, 180, 16, 180, 180 mm climbing 20 mm: the 16 mm piece rises
+        // under 0.5 mm but is not level track.
+        let mut layout = Layout::new("test");
+        let mut x = 0.0;
+        for length in [180.0, 180.0, 16.0, 180.0, 180.0] {
+            layout.add_piece("m/x", straight(length), Pose::new(x, 0.0, 0.0));
+            x += length;
+        }
+        let short = layout.pieces[2].id;
+        let (first, last) = (layout.pieces[0].id, layout.pieces[4].id);
+        layout.piece_mut(first).unwrap().height = Some(0.0);
+        layout.piece_mut(last).unwrap().height = Some(20.0);
+        let s = BenchworkSettings {
+            style: BenchStyle::OpenGrid,
+            ..Default::default()
+        };
+        let b = build(&layout, &s);
+        let boards: Vec<&BenchPart> = b
+            .parts
+            .iter()
+            .filter(|p| p.kind == BenchPartKind::Roadbed && p.pieces.contains(&short))
+            .collect();
+        assert!(!boards.is_empty());
+        for p in boards {
+            assert!(p.pieces.len() > 1, "the short piece got a board of its own");
+        }
     }
 
     #[test]

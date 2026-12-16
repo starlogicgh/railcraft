@@ -655,6 +655,11 @@ mod tests {
             pollster_block(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("device");
 
         let mut doc = Document::new();
+        // RAILCRAFT_PREVIEW_FILE=layout.railcraft renders that layout instead.
+        if let Ok(file) = std::env::var("RAILCRAFT_PREVIEW_FILE") {
+            doc.open(std::path::Path::new(&file)).unwrap();
+            return render_doc(&device, &queue, &doc);
+        }
         let mut last = doc
             .add_piece("marklin-k", "2200", None, None, None, None)
             .unwrap();
@@ -683,6 +688,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+        render_doc(&device, &queue, &doc);
+    }
+
+    fn render_doc(device: &wgpu::Device, queue: &wgpu::Queue, doc: &Document) {
         let scene = doc.model(&[], true);
         assert!(scene.triangle_count() > 1000);
         // RAILCRAFT_PREVIEW_GROUPS=roadbed,risers limits what is drawn.
@@ -697,8 +706,8 @@ mod tests {
             Err(_) => scene,
         };
 
-        let mut r = Renderer::new(&device);
-        r.upload(&device, &scene);
+        let mut r = Renderer::new(device);
+        r.upload(device, &scene);
         let mut camera = Camera::default();
         let (lo, hi) = scene.bounds().unwrap();
         camera.fit(lo, hi);
@@ -711,8 +720,8 @@ mod tests {
                 camera.distance *= zoom;
             }
         }
-        r.render(&device, &queue, [800, 500], &camera);
-        let (w, h, pixels) = r.read_image(&device, &queue);
+        r.render(device, queue, [800, 500], &camera);
+        let (w, h, pixels) = r.read_image(device, queue);
         let background = pixels.chunks(4).filter(|p| p[..3] == BACKGROUND[..]).count();
         let total = (w * h) as usize;
         assert!(background < total * 9 / 10, "the model covers part of the image");
