@@ -722,11 +722,17 @@ fn draw_bench_layer(
     layer: BenchLayer,
     color: Color32,
 ) {
+    // Points closer than a pixel are dropped: zoomed out, tiny segments
+    // with sharp turns make the stroke spike.
     let pts = |outline: &[DVec2]| {
-        outline
-            .iter()
-            .map(|&p| view.to_screen(rect, p))
-            .collect::<Vec<Pos2>>()
+        let mut out: Vec<Pos2> = Vec::with_capacity(outline.len());
+        for &p in outline {
+            let p = view.to_screen(rect, p);
+            if out.last().is_none_or(|q| q.distance(p) >= 1.0) {
+                out.push(p);
+            }
+        }
+        out
     };
     // Legs over beams.
     let mut parts: Vec<&BenchPart> = bench.parts.iter().filter(|p| p.kind.layer() == layer).collect();

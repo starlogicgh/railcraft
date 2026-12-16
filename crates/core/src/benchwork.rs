@@ -434,8 +434,20 @@ fn to_ls(points: &[(DVec2, f64)]) -> LineString<f64> {
     LineString::from(points.iter().map(|(p, _)| (p.x, p.y)).collect::<Vec<_>>())
 }
 
+/// The area along a route, `extra` wider than the track bed each side.
+/// The ends reach 0.5 mm further so that strips of joined pieces overlap:
+/// strips that only touch leave a zero-width slit when merged.
 fn strip(line: &Line, extra: f64) -> MultiPolygon<f64> {
-    to_ls(&line.points).buffer_with_style(BufferStyle::new(line.half_bed + extra).line_cap(LineCap::Butt))
+    const OVERLAP: f64 = 0.5;
+    let mut points = line.points.clone();
+    let n = points.len();
+    if n >= 2 {
+        let start = (points[0].0 - points[1].0).normalize_or_zero();
+        let end = (points[n - 1].0 - points[n - 2].0).normalize_or_zero();
+        points[0].0 += start * OVERLAP;
+        points[n - 1].0 += end * OVERLAP;
+    }
+    to_ls(&points).buffer_with_style(BufferStyle::new(line.half_bed + extra).line_cap(LineCap::Butt))
 }
 
 fn union_all(polys: impl IntoIterator<Item = MultiPolygon<f64>>) -> MultiPolygon<f64> {
@@ -447,12 +459,35 @@ fn rect_poly(min: DVec2, max: DVec2) -> Polygon<f64> {
     Rect::new(coord! {x: min.x, y: min.y}, coord! {x: max.x, y: max.y}).to_polygon()
 }
 
+/// A polygon ring as points, without the closing point, repeated points or
+/// hairpins (an edge going out and straight back, left by merging).
 fn ring(ls: &LineString<f64>) -> Vec<DVec2> {
     let mut pts: Vec<DVec2> = ls.coords().map(|c| DVec2::new(c.x, c.y)).collect();
     if pts.len() > 1 && pts.first() == pts.last() {
         pts.pop();
     }
+    clean_ring(&mut pts);
     pts
+}
+
+fn clean_ring(pts: &mut Vec<DVec2>) {
+    let mut i = 0;
+    let mut stable = 0;
+    while pts.len() > 3 && stable < pts.len() {
+        let n = pts.len();
+        let (a, p, c) = (pts[(i + n - 1) % n], pts[i % n], pts[(i + 1) % n]);
+        let (d1, d2) = (p - a, c - p);
+        let repeated = d1.length() < 1e-6;
+        let hairpin = d1.length() > 0.0 && d2.length() > 0.0 && d1.normalize().dot(d2.normalize()) < -0.999;
+        if repeated || hairpin {
+            pts.remove(i % n);
+            stable = 0;
+            i = i.saturating_sub(1);
+        } else {
+            stable += 1;
+            i = (i + 1) % pts.len();
+        }
+    }
 }
 
 /// Build the benchwork for a layout. `info` tells about a piece's track
@@ -1241,5 +1276,73 @@ mod layer_tests {
         layout.sync_bench_layers();
         assert!(layout.layers.iter().all(|l| l.generated.is_none()));
         assert_eq!(layout.layers[0].id, below);
+    }
+}
+
+#[cfg(test)]
+mod outline_tests {
+    use super::*;
+    use crate::geometry::Pose;
+    use crate::heights;
+
+    fn hairpins(outline: &[DVec2]) -> usize {
+        let n = outline.len();
+        (0..n)
+            .filter(|&i| {
+                let (a, p, c) = (outline[(i + n - 1) % n], outline[i], outline[(i + 1) % n]);
+                (p - a).normalize().dot((c - p).normalize()) < -0.99
+            })
+            .count()
+    }
+
+    #[test]
+    fn merged_outlines_have_no_hairpins() {
+        // A curve of four pieces: the strips meet at an angle.
+        let mut layout = Layout::new("t");
+        let curve = PieceGeometry::Curve {
+            radius: 360.0,
+            angle: 30f64.to_radians(),
+        };
+        let mut pose = Pose::new(0.0, 0.0, 0.0);
+        for _ in 0..4 {
+            layout.add_piece("c/24130", curve.clone(), pose);
+            let out = curve.connectors()[1];
+            pose = pose.transform(out);
+            pose.heading = crate::geometry::normalize_angle(pose.heading + std::f64::consts::PI);
+        }
+        let s = BenchworkSettings {
+            style: BenchStyle::OpenGrid,
+            trackbed: TrackbedMode::On,
+            ..Default::default()
+        };
+        let b = generate(&layout, &heights::solve(&layout), &s, &|_| TrackInfo {
+            bed_width: 40.0,
+            ballasted: false,
+        });
+        let boards: Vec<&BenchPart> = b
+            .parts
+            .iter()
+            .filter(|p| matches!(p.kind, BenchPartKind::Roadbed | BenchPartKind::Trackbed))
+            .collect();
+        assert!(!boards.is_empty());
+        for p in boards {
+            assert_eq!(hairpins(&p.outline), 0, "{:?}", p.kind);
+        }
+    }
+
+    #[test]
+    fn clean_ring_removes_a_hairpin() {
+        let mut pts = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(10.0, 0.0),
+            DVec2::new(10.0, 5.0),
+            DVec2::new(10.0, 0.0),
+            DVec2::new(20.0, 0.0),
+            DVec2::new(20.0, 10.0),
+            DVec2::new(0.0, 10.0),
+        ];
+        clean_ring(&mut pts);
+        assert_eq!(hairpins(&pts), 0);
+        assert!(!pts.contains(&DVec2::new(10.0, 5.0)));
     }
 }
