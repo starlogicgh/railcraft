@@ -8,7 +8,8 @@ use canvas::{CanvasEvent, CanvasState, ColorMode, Tool};
 use eframe::egui::{self, Margin, RichText};
 use icons::Icon;
 use railcraft_core::{LayerId, glam::DVec2, snap::free_connectors};
-use railcraft_document::{Document, EndRef, ShapeStyle, SharedDocument};
+use railcraft_core::{PieceGeometry, Pose};
+use railcraft_document::{ConnectionPlan, Document, EndRef, ShapeStyle, SharedDocument};
 use railcraft_mcp::{DEFAULT_PORT, RailCraftServer, serve_http};
 use selection::{Selection, first_open_end};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -51,19 +52,21 @@ enum FileAction {
 pub enum Pane {
     Properties,
     Heights,
+    Benchwork,
     Layers,
     Blocks,
     Parts,
 }
 
 impl Pane {
-    pub const TOP: [Pane; 2] = [Pane::Properties, Pane::Heights];
+    pub const TOP: [Pane; 3] = [Pane::Properties, Pane::Heights, Pane::Benchwork];
     pub const BOTTOM: [Pane; 3] = [Pane::Layers, Pane::Blocks, Pane::Parts];
 
     pub fn title(self) -> &'static str {
         match self {
             Pane::Properties => "Properties",
             Pane::Heights => "Heights",
+            Pane::Benchwork => "Benchwork",
             Pane::Layers => "Layers",
             Pane::Blocks => "Blocks",
             Pane::Parts => "Parts",
@@ -74,6 +77,7 @@ impl Pane {
         match self {
             Pane::Properties => Icon::Properties,
             Pane::Heights => Icon::Heights,
+            Pane::Benchwork => Icon::Bench,
             Pane::Layers => Icon::Layers,
             Pane::Blocks => Icon::Blocks,
             Pane::Parts => Icon::Parts,
@@ -126,6 +130,9 @@ pub enum Renaming {
     Block(u64, String),
 }
 
+/// Which plan is cached: the two ends and the document revision.
+type PlanKey = (EndRef, EndRef, u64);
+
 struct RailCraftApp {
     /// Shared with the MCP server: agent edits appear here live.
     doc: SharedDocument,
@@ -142,6 +149,9 @@ struct RailCraftApp {
     /// Layer highlighted in the Layers panel (target of its buttons).
     layer_sel: Option<u64>,
     renaming: Option<Renaming>,
+    /// The planned connection between the two selected ends, kept until
+    /// the ends or the document change: (from, to, revision) and the plan.
+    plan: Option<(PlanKey, Result<ConnectionPlan, String>)>,
     /// Size of the canvas last frame, for Fit.
     canvas_size: Option<egui::Vec2>,
     mcp: Arc<Mutex<McpStatus>>,
@@ -173,6 +183,7 @@ impl RailCraftApp {
             layer_sel: None,
             renaming: None,
             canvas_size: None,
+            plan: None,
             mcp,
             message: None,
             pending: None,
@@ -270,6 +281,61 @@ impl RailCraftApp {
         }
     }
 
+    /// The plan for joining the two selected ends, worked out once per
+    /// pair of ends and document revision.
+    fn connection_plan(&mut self, doc: &Document) -> Option<&Result<ConnectionPlan, String>> {
+        let (Some(from), Some(to)) = (self.sel.end, self.sel.other_end) else {
+            self.plan = None;
+            return None;
+        };
+        let key = (from, to, doc.revision());
+        if self.plan.as_ref().is_none_or(|(k, _)| *k != key) {
+            let plan = doc.plan_connection(from, to, None).map_err(|e| e.to_string());
+            self.plan = Some((key, plan));
+        }
+        self.plan.as_ref().map(|(_, p)| p)
+    }
+
+    /// Lay the planned connection and select the new pieces, so Delete
+    /// takes them out again.
+    fn connect_selected_ends(&mut self, doc: &mut Document) {
+        let (Some(from), Some(to)) = (self.sel.end, self.sel.other_end) else {
+            return;
+        };
+        let result = doc.connect_ends(from, to, None);
+        if let Some(r) = self.report(result) {
+            self.sel = Selection {
+                pieces: r.pieces.iter().map(|p| p.id).collect(),
+                ..Default::default()
+            };
+            if !r.joined {
+                self.message = Some(format!(
+                    "Laid {} pieces; a {:.1} mm gap remains",
+                    r.pieces.len(),
+                    r.gap_mm
+                ));
+            }
+        }
+    }
+
+    /// The planned pieces with their geometry, for the canvas preview.
+    fn plan_preview(&self, doc: &Document) -> Vec<(PieceGeometry, Pose)> {
+        let Some((_, Ok(plan))) = &self.plan else {
+            return Vec::new();
+        };
+        if self.sel.other_end.is_none() {
+            return Vec::new();
+        }
+        plan.pieces
+            .iter()
+            .filter_map(|p| {
+                let sys = doc.systems().iter().find(|s| s.id == p.system)?;
+                let geometry = sys.piece(&p.article)?.geometry.clone();
+                Some((geometry, Pose::new(p.x, p.y, p.rotation_deg.to_radians())))
+            })
+            .collect()
+    }
+
     fn select_all(&mut self, doc: &Document) {
         let l = doc.layout();
         self.sel = Selection {
@@ -286,6 +352,7 @@ impl RailCraftApp {
                 .map(|s| s.id.0)
                 .collect(),
             end: None,
+            other_end: None,
         };
     }
 
@@ -307,7 +374,11 @@ impl RailCraftApp {
                     self.sel.end = nearest_open_end(doc, id, at);
                 }
             }
-            CanvasEvent::SelectEnd(end) => self.sel = Selection::at_end(end),
+            CanvasEvent::SelectEnd { end, additive } => match self.sel.end {
+                // Shift-click a second end: the two ends to connect.
+                Some(first) if additive && first != end => self.sel.other_end = Some(end),
+                _ => self.sel = Selection::at_end(end),
+            },
             CanvasEvent::SelectShape { id, additive } => {
                 if additive {
                     self.sel.toggle_shape(id);
@@ -365,6 +436,7 @@ impl RailCraftApp {
                 plain(egui::Key::B),
                 plain(egui::Key::H),
                 plain(egui::Key::N),
+                plain(egui::Key::C) || i.key_pressed(egui::Key::Enter),
                 plain(egui::Key::Tab),
                 plain(egui::Key::V),
                 plain(egui::Key::R),
@@ -383,6 +455,7 @@ impl RailCraftApp {
             block,
             heights,
             articles,
+            connect,
             tab,
             v,
             r,
@@ -393,8 +466,13 @@ impl RailCraftApp {
         if delete {
             self.delete_selected(doc);
         }
+        if connect {
+            self.connect_selected_ends(doc);
+        }
         if escape && !self.canvas.cancel_draft() {
-            if self.canvas.tool != Tool::Select {
+            if self.sel.other_end.is_some() {
+                self.sel.other_end = None;
+            } else if self.canvas.tool != Tool::Select {
                 self.canvas.set_tool(Tool::Select);
             } else {
                 self.sel.clear();
@@ -501,6 +579,7 @@ impl RailCraftApp {
                 ui.separator();
                 ui.checkbox(&mut self.canvas.show_heights, "Height labels        H");
                 ui.checkbox(&mut self.canvas.show_articles, "Article numbers      N");
+                ui.checkbox(&mut self.canvas.show_benchwork, "Benchwork");
                 ui.separator();
                 ui.checkbox(&mut self.dock.library, "Library");
                 for pane in Pane::TOP.into_iter().chain(Pane::BOTTOM) {
@@ -582,6 +661,39 @@ impl RailCraftApp {
     fn options_bar(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
         ui.horizontal_centered(|ui| {
             match self.canvas.tool {
+                Tool::Select if self.sel.other_end.is_some() => {
+                    let plan = self.connection_plan(doc).cloned();
+                    let ok = matches!(plan, Some(Ok(_)));
+                    if icons::labeled(
+                        ui,
+                        Icon::Plus,
+                        "Connect",
+                        ok,
+                        "Lay the planned track between the two ends (Enter or C)",
+                    )
+                    .clicked()
+                    {
+                        self.connect_selected_ends(doc);
+                    }
+                    ui.separator();
+                    match plan {
+                        Some(Ok(p)) => {
+                            let gap = if p.gap_mm < 0.05 {
+                                "closes exactly".to_owned()
+                            } else {
+                                format!("{:.1} mm play", p.gap_mm)
+                            };
+                            ui.label(format!("{} pieces · {gap}", p.pieces.len()));
+                            ui.label(
+                                RichText::new("Enter to accept · Esc to cancel").color(theme::TEXT_WEAK),
+                            );
+                        }
+                        Some(Err(e)) => {
+                            ui.label(RichText::new(e).color(theme::WARN));
+                        }
+                        None => {}
+                    }
+                }
                 Tool::Select => {
                     let has_sel = !self.sel.is_empty();
                     let single = self.sel.single_piece().is_some();
@@ -623,7 +735,10 @@ impl RailCraftApp {
                     let count = self.sel.pieces.len() + self.sel.shapes.len();
                     let what = match (count, self.sel.end) {
                         (0, _) => "Nothing selected".to_owned(),
-                        (1, Some(end)) => format!("Piece {} · end {} selected", end.piece, end.connector),
+                        (1, Some(end)) => format!(
+                            "Piece {} · end {} selected · Shift-click another open end to connect them",
+                            end.piece, end.connector
+                        ),
                         (1, None) => "1 item selected".to_owned(),
                         (n, _) => format!("{n} items selected"),
                     };
@@ -636,6 +751,8 @@ impl RailCraftApp {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.toggle_value(&mut self.canvas.show_benchwork, "Benchwork")
+                    .on_hover_text("Show the generated benchwork under the track (Benchwork panel)");
                 ui.toggle_value(&mut self.canvas.show_heights, "Heights")
                     .on_hover_text("Show the rail height at every joint (H)");
                 ui.toggle_value(&mut self.canvas.show_articles, "Articles")
@@ -864,11 +981,13 @@ impl eframe::App for RailCraftApp {
         }
 
         let gauge = doc.systems()[self.current_system].gauge;
+        self.connection_plan(&doc);
+        let preview = self.plan_preview(&doc);
         let events = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::CANVAS))
             .show(ui, |ui| {
                 self.canvas_size = Some(ui.available_size());
-                canvas::show(ui, &mut self.canvas, &doc, &self.sel, gauge)
+                canvas::show(ui, &mut self.canvas, &doc, &self.sel, gauge, &preview)
             })
             .inner;
         for event in events {

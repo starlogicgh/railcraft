@@ -7,7 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+geo = "0.34"
 glam.workspace = true
+schemars.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

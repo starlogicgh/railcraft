@@ -4,7 +4,7 @@
 //! documented: the doc comments become the JSON schema descriptions.
 //! Colours are "#rrggbb" strings.
 
-use railcraft_core::{LayerKind, ShapeKind, glam::DVec2};
+use railcraft_core::{BenchPartKind, BenchStyle, BenchworkSettings, LayerKind, ShapeKind, glam::DVec2};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -299,4 +299,143 @@ pub struct PartLine {
     pub article: String,
     pub name: String,
     pub count: usize,
+}
+
+/// One piece of a planned connection, in laying order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PlannedPiece {
+    pub system: String,
+    pub article: String,
+    pub name: String,
+    /// Which of its connectors joins the previous piece (1 lays a curve
+    /// turning right).
+    pub attach_by: usize,
+    /// Where it will be placed (pose of connector 0's piece origin), mm.
+    pub x: f64,
+    pub y: f64,
+    pub rotation_deg: f64,
+}
+
+/// A way to join two open ends with catalog pieces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ConnectionPlan {
+    pub from: EndRef,
+    pub to: EndRef,
+    pub system: String,
+    pub pieces: Vec<PlannedPiece>,
+    /// Remaining distance between the last piece and the target end, mm.
+    pub gap_mm: f64,
+    /// Remaining heading mismatch at the target end, degrees.
+    pub heading_error_deg: f64,
+}
+
+/// The pieces laid by connect_ends.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ConnectResult {
+    pub pieces: Vec<PieceView>,
+    pub gap_mm: f64,
+    /// Whether the last piece is joined to the target end.
+    pub joined: bool,
+}
+
+/// Changes to the benchwork settings; fields left out stay as they are.
+/// Sizes in mm.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BenchworkChanges {
+    /// Generate benchwork for this layout.
+    pub enabled: Option<bool>,
+    /// table (plywood top) or open_grid (cut-out roadbed on risers).
+    pub style: Option<BenchStyle>,
+    /// Floor to the surface under track at height 0.
+    pub top_height: Option<f64>,
+    /// Frame edge beyond the track bed.
+    pub margin: Option<f64>,
+    /// Largest module, long side.
+    pub max_module_length: Option<f64>,
+    /// Largest module, short side.
+    pub max_module_width: Option<f64>,
+    pub timber_thickness: Option<f64>,
+    pub timber_depth: Option<f64>,
+    pub joist_spacing: Option<f64>,
+    pub leg_size: Option<f64>,
+    pub leg_spacing: Option<f64>,
+    /// Plywood for the top and the roadbed.
+    pub sheet_thickness: Option<f64>,
+    /// Roadbed beyond the track bed, each side.
+    pub roadbed_margin: Option<f64>,
+    /// Open grid: top of the frame below height 0's roadbed.
+    pub grid_drop: Option<f64>,
+    /// Table: distance between risers under raised track.
+    pub riser_spacing: Option<f64>,
+    /// Shortest riser that can be fixed.
+    pub min_riser: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModuleView {
+    pub name: String,
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BenchPartView {
+    pub kind: BenchPartKind,
+    /// Module name, e.g. "M1".
+    pub module: String,
+    /// Footprint in plan, mm.
+    pub outline: Vec<[f64; 2]>,
+    /// Heights above the floor, mm.
+    pub z_bottom: f64,
+    pub z_top: f64,
+    /// As cut, mm. For a riser the length is its height.
+    pub length: f64,
+    pub width: f64,
+    pub thickness: f64,
+    /// Track pieces it carries.
+    pub pieces: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BenchWarningView {
+    pub message: String,
+    pub x: f64,
+    pub y: f64,
+    pub pieces: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CutLineView {
+    /// side_beam, end_beam, joist, leg, top, roadbed or riser.
+    pub kind: BenchPartKind,
+    pub part: String,
+    pub material: String,
+    pub length_mm: f64,
+    pub width_mm: f64,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TimberTotal {
+    pub material: String,
+    pub metres: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BenchworkView {
+    pub settings: BenchworkSettings,
+    pub modules: Vec<ModuleView>,
+    /// Every board (only when asked for: it can be long).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Vec<BenchPartView>>,
+    pub part_count: usize,
+    /// Problems to fix: risers too short, unsupported roadbed, turnouts
+    /// across module joints.
+    pub warnings: Vec<BenchWarningView>,
+    pub cut_list: Vec<CutLineView>,
+    pub timber: Vec<TimberTotal>,
+    /// Plywood needed (bounding boxes), m².
+    pub plywood_m2: f64,
 }

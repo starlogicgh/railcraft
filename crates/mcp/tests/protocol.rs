@@ -64,6 +64,10 @@ async fn agent_builds_a_siding() {
         "add_shape",
         "update_shape",
         "delete_shapes",
+        "plan_connection",
+        "connect_ends",
+        "get_benchwork",
+        "set_benchwork",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}: {names:?}");
     }
@@ -231,5 +235,91 @@ async fn agent_uses_layers_blocks_heights_and_shapes() {
     let parts = call(&client, "parts_list", json!({})).await;
     assert_eq!(structured(&parts)["total_pieces"], json!(3));
 
+    client.cancel().await.ok();
+}
+
+#[tokio::test]
+async fn agent_joins_two_ends_automatically() {
+    let doc = Document::new().shared();
+    let client = connect(doc.clone()).await;
+    let place = |x: f64, y: f64| json!({"system": "marklin-c", "article": "24188", "position": {"x": x, "y": y, "rotation_deg": 0}});
+    let a = call(&client, "add_piece", place(0.0, 0.0)).await;
+    let b = call(&client, "add_piece", place(900.0, 77.5)).await;
+    let (a, b) = (
+        structured(&a)["id"].as_u64().unwrap(),
+        structured(&b)["id"].as_u64().unwrap(),
+    );
+    let ends = json!({"from": {"piece": a, "connector": 1}, "to": {"piece": b, "connector": 0}});
+
+    let plan = call(&client, "plan_connection", ends.clone()).await;
+    let pieces = structured(&plan)["pieces"].as_array().unwrap().len();
+    assert!(pieces > 0);
+    assert!(structured(&plan)["gap_mm"].as_f64().unwrap() <= 1.0);
+
+    let laid = call(&client, "connect_ends", ends).await;
+    assert_eq!(structured(&laid)["joined"], json!(true));
+    assert_eq!(structured(&laid)["pieces"].as_array().unwrap().len(), pieces);
+
+    // Joining an end that is no longer open is refused with guidance.
+    let again = call(
+        &client,
+        "connect_ends",
+        json!({"from": {"piece": a, "connector": 1}, "to": {"piece": b, "connector": 0}}),
+    )
+    .await;
+    assert_eq!(again.is_error, Some(true));
+    assert!(format!("{:?}", again.content).contains("open_ends"));
+    client.cancel().await.ok();
+}
+
+#[tokio::test]
+async fn agent_generates_benchwork() {
+    let doc = Document::new().shared();
+    let client = connect(doc.clone()).await;
+    let mut last = structured(
+        &call(
+            &client,
+            "add_piece",
+            json!({"system": "marklin-c", "article": "24188"}),
+        )
+        .await,
+    )["id"]
+        .as_u64()
+        .unwrap();
+    for _ in 0..7 {
+        let r = call(
+            &client,
+            "add_piece",
+            json!({"system": "marklin-c", "article": "24188", "attach_to": {"piece": last, "connector": 1}}),
+        )
+        .await;
+        last = structured(&r)["id"].as_u64().unwrap();
+    }
+    let on = call(
+        &client,
+        "set_benchwork",
+        json!({"enabled": true, "style": "open_grid", "grid_drop": 120}),
+    )
+    .await;
+    let on = structured(&on);
+    assert_eq!(on["settings"]["style"], json!("open_grid"));
+    assert_eq!(on["modules"].as_array().unwrap().len(), 2);
+    assert!(
+        on["cut_list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == json!("riser"))
+    );
+
+    let full = call(&client, "get_benchwork", json!({"include_parts": true})).await;
+    let full = structured(&full);
+    assert_eq!(
+        full["parts"].as_array().unwrap().len() as u64,
+        full["part_count"].as_u64().unwrap()
+    );
+
+    let bad = call(&client, "set_benchwork", json!({"max_module_width": 5000})).await;
+    assert_eq!(bad.is_error, Some(true));
     client.cancel().await.ok();
 }

@@ -7,9 +7,9 @@
 //! stdio.
 
 use railcraft_document::{
-    BlockChanges, BlockView, DeleteResult, Document, EndRef, HeightRulesView, LayerChanges, LayerKindView,
-    LayerView, LayoutView, OpError, PartLine, PieceInfo, PieceView, Placement, ShapeGeometry, ShapeStyle,
-    ShapeView, SharedDocument, SystemInfo,
+    BenchworkChanges, BenchworkView, BlockChanges, BlockView, ConnectResult, ConnectionPlan, DeleteResult,
+    Document, EndRef, HeightRulesView, LayerChanges, LayerKindView, LayerView, LayoutView, OpError, PartLine,
+    PieceInfo, PieceView, Placement, ShapeGeometry, ShapeStyle, ShapeView, SharedDocument, SystemInfo,
 };
 use rmcp::{
     Json, ServerHandler, ServiceExt,
@@ -38,7 +38,10 @@ colours are \"#rrggbb\". \
 Build track by joining pieces at their connectors: list_track_systems, then list_pieces \
 to choose articles, then add_piece. The first piece needs no placement; every later \
 piece is attached to an open end (get_layout lists them under open_ends) or given a \
-position. Curves turn left as added; use flip_piece (or attach_by) to turn right. \
+position. Curves turn left as added, except that a curve joined to a curve keeps bending \
+the same way; use flip_piece (or attach_by) to turn the other way. \
+To join two open ends, plan_connection finds the cleanest run of straights and curves \
+(fewest pieces, no tiny fillers) and connect_ends lays it. \
 For turnouts, connector 0 is the points and connectors 1.. are the route ends. \
 Layers: track pieces go on track layers; drawings (add_shape) go on below-track layers \
 (benchwork, walls) or above-track layers (scenery, labels). Locked layers refuse edits. \
@@ -46,6 +49,10 @@ Blocks group track pieces into sections for train control. \
 Heights: set_piece_heights hard-sets a piece's rail-top height; all other pieces get theirs \
 from the track around them (even ramps between hard-set pieces, level beyond them). \
 get_layout lists height conflicts (too steep, steps, too little clearance) to fix. \
+Benchwork is generated from the track and its heights and follows every change: switch it on \
+with set_benchwork (style table or open_grid, sizes in mm), then get_benchwork gives the \
+modules, a cut list, timber and plywood totals, and warnings to fix (risers too short, \
+roadbed without support, turnouts across module joints). \
 The human user sees every change live in the RailCraft window.";
 
 /// Called after every change, e.g. to make the GUI redraw.
@@ -76,7 +83,8 @@ pub struct AddPieceParams {
     /// Open end to join the new piece to (from get_layout's open_ends).
     /// Leave out to use `position`, or for the first piece of an empty layout.
     pub attach_to: Option<EndRef>,
-    /// Which connector of the new piece joins `attach_to` (default 0).
+    /// Which connector of the new piece joins `attach_to`. Default 0, except
+    /// that a curve joined to a curve defaults to bending the same way.
     /// Joining a curve by connector 1 makes it turn the other way; joining a
     /// turnout by connector 1 or 2 enters it from the frog end.
     pub attach_by: Option<usize>,
@@ -222,6 +230,23 @@ pub struct UpdateShapeParams {
 pub struct ShapesParams {
     /// Shape ids from get_layout.
     pub shapes: Vec<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetBenchworkParams {
+    /// Also list every board with its outline and heights (long).
+    #[serde(default)]
+    pub include_parts: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ConnectParams {
+    /// Open end to start from (from get_layout's open_ends).
+    pub from: EndRef,
+    /// Open end to reach.
+    pub to: EndRef,
+    /// Track system to fill with (default: the system of the `from` piece).
+    pub system: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -411,6 +436,41 @@ impl RailCraftServer {
         Parameters(p): Parameters<HeightRulesParams>,
     ) -> ToolResult<HeightRulesView> {
         self.edit(|d| Ok(d.set_height_rules(p.max_grade_percent, p.min_clearance_mm)))
+    }
+
+    #[tool(
+        description = "The benchwork generated from the track: modules, cut list, timber and plywood totals, warnings; with include_parts every board (outline, heights above the floor, cut size).",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_benchwork(
+        &self,
+        Parameters(p): Parameters<GetBenchworkParams>,
+    ) -> ToolResult<BenchworkView> {
+        self.with_doc(false, |d| Ok(d.benchwork_view(p.include_parts)))
+            .map(Json)
+    }
+
+    #[tool(
+        description = "Switch the generated benchwork on or off and change how it is built: style (table or open_grid), top height above the floor, module size, timber, spacing and plywood sizes (mm). Fields left out stay as they are."
+    )]
+    async fn set_benchwork(&self, Parameters(p): Parameters<BenchworkChanges>) -> ToolResult<BenchworkView> {
+        self.edit(|d| d.set_benchwork(p))
+    }
+
+    #[tool(
+        description = "Find the cleanest way to join two open ends with straights and curves (fewest pieces, few direction changes, no tiny fillers). Changes nothing: returns the pieces with their positions and the remaining gap, or explains why the ends can't be joined.",
+        annotations(read_only_hint = true)
+    )]
+    async fn plan_connection(&self, Parameters(p): Parameters<ConnectParams>) -> ToolResult<ConnectionPlan> {
+        self.with_doc(false, |d| d.plan_connection(p.from, p.to, p.system.as_deref()))
+            .map(Json)
+    }
+
+    #[tool(
+        description = "Join two open ends with the pieces plan_connection finds, and return the pieces laid."
+    )]
+    async fn connect_ends(&self, Parameters(p): Parameters<ConnectParams>) -> ToolResult<ConnectResult> {
+        self.edit(|d| d.connect_ends(p.from, p.to, p.system.as_deref()))
     }
 
     // --- Layers ---

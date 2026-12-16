@@ -8,9 +8,10 @@ use crate::selection::Selection;
 use crate::{Pane, RailCraftApp, Renaming, theme};
 use eframe::egui::{self, Color32, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 use railcraft_catalog::Category;
-use railcraft_core::Color;
+use railcraft_core::{BenchPartKind, BenchStyle, Color};
 use railcraft_document::{
-    BlockChanges, Document, LayerChanges, LayerKindView, LayerView, PieceView, ShapeGeometry, ShapeStyle,
+    BenchworkChanges, BlockChanges, Document, LayerChanges, LayerKindView, LayerView, PieceView,
+    ShapeGeometry, ShapeStyle,
 };
 
 /// A change chosen inside a row, applied after the row is drawn.
@@ -288,6 +289,7 @@ impl RailCraftApp {
             .show(ui, |ui| match pane {
                 Pane::Properties => padded(ui, |ui| self.properties(ui, doc)),
                 Pane::Heights => padded(ui, |ui| self.heights(ui, doc)),
+                Pane::Benchwork => padded(ui, |ui| self.benchwork(ui, doc)),
                 Pane::Layers => self.layers(ui, doc),
                 Pane::Blocks => self.blocks(ui, doc),
                 Pane::Parts => padded(ui, |ui| parts_list(ui, doc)),
@@ -1017,6 +1019,191 @@ impl RailCraftApp {
     }
 
     // --- Heights -------------------------------------------------------------------------
+
+    fn benchwork(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
+        let view = doc.benchwork_view(false);
+        let mut s = view.settings;
+        let before = s;
+        ui.checkbox(&mut s.enabled, "Generate benchwork from the track");
+        if !s.enabled {
+            ui.add_space(4.0);
+            ui.label(weak(
+                "Builds modules, frame, legs, roadbed and risers under the track, following its heights.",
+            ));
+        } else {
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut s.style, BenchStyle::Table, "Table")
+                    .on_hover_text("Plywood top on a frame; raised track on roadbed and risers");
+                ui.radio_value(&mut s.style, BenchStyle::OpenGrid, "Open grid")
+                    .on_hover_text("Frame without a top; all track on cut-out roadbed on risers");
+            });
+            ui.add_space(2.0);
+            let mm = |ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64| {
+                ui.add(egui::DragValue::new(v).suffix(" mm").speed(1.0).range(lo..=hi));
+            };
+            egui::Grid::new("bench_settings")
+                .num_columns(2)
+                .spacing([10.0, 5.0])
+                .show(ui, |ui| {
+                    ui.label(weak("Top height"))
+                        .on_hover_text("Floor to the surface under track at height 0");
+                    mm(ui, &mut s.top_height, 100.0, 2000.0);
+                    ui.end_row();
+                    ui.label(weak("Module max"));
+                    ui.horizontal(|ui| {
+                        mm(ui, &mut s.max_module_length, 200.0, 3000.0);
+                        ui.label("×");
+                        mm(ui, &mut s.max_module_width, 200.0, s.max_module_length);
+                    });
+                    ui.end_row();
+                    ui.label(weak("Edge margin"))
+                        .on_hover_text("Frame edge beyond the track bed");
+                    mm(ui, &mut s.margin, 0.0, 500.0);
+                    ui.end_row();
+                    ui.label(weak("Timber"));
+                    ui.horizontal(|ui| {
+                        mm(ui, &mut s.timber_thickness, 5.0, 100.0);
+                        ui.label("×");
+                        mm(ui, &mut s.timber_depth, 10.0, 300.0);
+                    });
+                    ui.end_row();
+                    ui.label(weak("Joists every"));
+                    mm(ui, &mut s.joist_spacing, 100.0, 1000.0);
+                    ui.end_row();
+                    ui.label(weak("Legs"));
+                    ui.horizontal(|ui| {
+                        mm(ui, &mut s.leg_size, 10.0, 150.0);
+                        ui.label(weak("every"));
+                        mm(ui, &mut s.leg_spacing, 200.0, 3000.0);
+                    });
+                    ui.end_row();
+                    ui.label(weak("Plywood"));
+                    mm(ui, &mut s.sheet_thickness, 3.0, 40.0);
+                    ui.end_row();
+                    ui.label(weak("Roadbed margin"))
+                        .on_hover_text("Roadbed beyond the track bed, each side");
+                    mm(ui, &mut s.roadbed_margin, 0.0, 200.0);
+                    ui.end_row();
+                    if s.style == BenchStyle::OpenGrid {
+                        ui.label(weak("Grid drop"))
+                            .on_hover_text("How far the top of the frame is below height 0's roadbed");
+                        mm(ui, &mut s.grid_drop, 0.0, 500.0);
+                    } else {
+                        ui.label(weak("Risers every"))
+                            .on_hover_text("Under raised track on the table");
+                        mm(ui, &mut s.riser_spacing, 50.0, 1000.0);
+                    }
+                    ui.end_row();
+                    ui.label(weak("Shortest riser"));
+                    mm(ui, &mut s.min_riser, 0.0, 200.0);
+                    ui.end_row();
+                    ui.label(weak("Show"));
+                    ui.checkbox(&mut self.canvas.show_benchwork, "on the canvas");
+                    ui.end_row();
+                });
+        }
+        if s != before {
+            let result = doc.set_benchwork(BenchworkChanges {
+                enabled: Some(s.enabled),
+                style: Some(s.style),
+                top_height: Some(s.top_height),
+                margin: Some(s.margin),
+                max_module_length: Some(s.max_module_length),
+                max_module_width: Some(s.max_module_width),
+                timber_thickness: Some(s.timber_thickness),
+                timber_depth: Some(s.timber_depth),
+                joist_spacing: Some(s.joist_spacing),
+                leg_size: Some(s.leg_size),
+                leg_spacing: Some(s.leg_spacing),
+                sheet_thickness: Some(s.sheet_thickness),
+                roadbed_margin: Some(s.roadbed_margin),
+                grid_drop: Some(s.grid_drop),
+                riser_spacing: Some(s.riser_spacing),
+                min_riser: Some(s.min_riser),
+            });
+            if s.enabled && !before.enabled {
+                self.canvas.show_benchwork = true;
+            }
+            self.report(result);
+            return;
+        }
+        if !s.enabled {
+            return;
+        }
+
+        ui.add_space(8.0);
+        let timber: f64 = view.timber.iter().map(|t| t.metres).sum();
+        ui.label(format!(
+            "{} modules · {} parts · {:.1} m timber · {:.2} m² plywood",
+            view.modules.len(),
+            view.part_count,
+            timber,
+            view.plywood_m2
+        ));
+        ui.add_space(4.0);
+        if view.warnings.is_empty() {
+            ui.label(RichText::new("No problems found").color(theme::OK));
+        }
+        for w in &view.warnings {
+            let text = RichText::new(&w.message).color(theme::WARN);
+            if ui
+                .add(egui::Label::new(text).sense(Sense::click()))
+                .on_hover_text("Click to select the pieces")
+                .clicked()
+            {
+                self.sel = Selection {
+                    pieces: w.pieces.iter().copied().collect(),
+                    ..Default::default()
+                };
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Cut list").strong());
+            if ui
+                .small_button("Copy")
+                .on_hover_text("Copy the cut list as CSV")
+                .clicked()
+            {
+                let mut csv = String::from("part,material,length_mm,width_mm,count\n");
+                for c in &view.cut_list {
+                    csv += &format!(
+                        "{},{},{},{},{}\n",
+                        c.part, c.material, c.length_mm, c.width_mm, c.count
+                    );
+                }
+                ui.ctx().copy_text(csv);
+            }
+        });
+        egui::Grid::new("cut_list")
+            .num_columns(3)
+            .spacing([10.0, 3.0])
+            .show(ui, |ui| {
+                let mut material = "";
+                for c in &view.cut_list {
+                    if c.material != material {
+                        material = &c.material;
+                        ui.label(weak(material));
+                        ui.end_row();
+                    }
+                    ui.label(&c.part);
+                    let size = if c.kind == BenchPartKind::Riser {
+                        format!("{:.0} high × {:.0}", c.length_mm, c.width_mm)
+                    } else if c.kind.is_sheet() {
+                        format!("{:.0} × {:.0}", c.length_mm, c.width_mm)
+                    } else {
+                        format!("{:.0}", c.length_mm)
+                    };
+                    ui.label(RichText::new(size).monospace());
+                    ui.label(format!("× {}", c.count));
+                    ui.end_row();
+                }
+            });
+        for t in &view.timber {
+            ui.label(weak(format!("{}: {:.1} m", t.material, t.metres)));
+        }
+    }
 
     fn heights(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
         let rules = doc.layout_view().height_rules;

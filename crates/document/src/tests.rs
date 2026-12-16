@@ -270,3 +270,143 @@ fn save_and_open_round_trip() {
     assert_eq!(view.blocks[0].pieces, vec![p.id]);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+fn open_end_heading(doc: &Document, piece: u64) -> f64 {
+    doc.layout_view()
+        .open_ends
+        .iter()
+        .find(|e| e.piece == piece)
+        .expect("an open end")
+        .heading_deg
+}
+
+#[test]
+fn a_curve_on_a_curve_keeps_bending_the_same_way() {
+    let mut doc = Document::new();
+    let a = add(&mut doc, "marklin-c", "24130", None);
+    let b = add(&mut doc, "marklin-c", "24130", end(a.id, 1));
+    assert!(
+        (open_end_heading(&doc, b.id) - 60.0).abs() < 0.01,
+        "left stays left"
+    );
+    // Turn right explicitly once...
+    let c = doc
+        .add_piece("marklin-c", "24130", end(b.id, 1), Some(1), None, None)
+        .unwrap();
+    assert!((open_end_heading(&doc, c.id) - 30.0).abs() < 0.01);
+    // ...and the next curve follows to the right by itself.
+    let d = add(&mut doc, "marklin-c", "24130", end(c.id, 0));
+    assert!(open_end_heading(&doc, d.id).abs() < 0.01, "right stays right");
+    // A curve after a straight still turns left by default.
+    let s = add(&mut doc, "marklin-c", "24188", end(d.id, 0));
+    let e = add(&mut doc, "marklin-c", "24130", end(s.id, 1));
+    assert!((open_end_heading(&doc, e.id) - 30.0).abs() < 0.01);
+}
+
+fn place(doc: &mut Document, article: &str, x: f64, y: f64, rotation_deg: f64) -> PieceView {
+    doc.add_piece(
+        "marklin-c",
+        article,
+        None,
+        None,
+        Some(Placement { x, y, rotation_deg }),
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn connect_ends_fills_an_offset_with_track() {
+    let mut doc = Document::new();
+    let a = place(&mut doc, "24188", 0.0, 0.0, 0.0);
+    let b = place(&mut doc, "24188", 900.0, 77.5, 0.0);
+    let from = EndRef {
+        piece: a.id,
+        connector: 1,
+    };
+    let to = EndRef {
+        piece: b.id,
+        connector: 0,
+    };
+
+    let plan = doc.plan_connection(from, to, None).unwrap();
+    assert_eq!(plan.system, "marklin-c");
+    assert!(plan.gap_mm <= 1.0, "{plan:?}");
+    assert!(!plan.pieces.is_empty());
+    assert_eq!(doc.layout().pieces.len(), 2, "planning changes nothing");
+
+    let result = doc.connect_ends(from, to, None).unwrap();
+    assert!(result.joined, "{result:?}");
+    assert_eq!(result.pieces.len(), plan.pieces.len());
+    // Only the two outer ends are left open.
+    let open = doc.layout_view().open_ends;
+    assert_eq!(open.len(), 2, "{open:?}");
+}
+
+#[test]
+fn connect_ends_explains_an_impossible_heading() {
+    // The generic system only has 15° and 30° curves: 17° can't be made.
+    let mut doc = Document::new();
+    let a = place(&mut doc, "24188", 0.0, 0.0, 0.0);
+    let b = place(&mut doc, "24188", 900.0, 300.0, 17.0);
+    let err = doc
+        .plan_connection(
+            EndRef {
+                piece: a.id,
+                connector: 1,
+            },
+            EndRef {
+                piece: b.id,
+                connector: 0,
+            },
+            Some("generic-h0"),
+        )
+        .unwrap_err();
+    assert!(matches!(err, OpError::NoConnection(_)));
+    assert!(err.to_string().contains("heading"), "{err}");
+}
+
+#[test]
+fn benchwork_follows_the_track() {
+    let mut doc = Document::new();
+    assert!(doc.benchwork().parts.is_empty(), "off by default");
+    let a = add(&mut doc, "marklin-c", "24188", None);
+    let mut last = a;
+    for _ in 0..7 {
+        last = add(&mut doc, "marklin-c", "24188", end(last.id, 1));
+    }
+    let view = doc
+        .set_benchwork(BenchworkChanges {
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(view.modules.len(), 2, "{:?}", view.modules);
+    assert!(view.cut_list.iter().any(|c| c.part == "Top" && c.count == 2));
+    assert!(view.timber.iter().any(|t| t.metres > 1.0));
+
+    // More track: the benchwork grows by itself.
+    for _ in 0..6 {
+        last = add(&mut doc, "marklin-c", "24188", end(last.id, 1));
+    }
+    assert_eq!(doc.benchwork_view(false).modules.len(), 3);
+
+    // Settings are checked and saved with the layout.
+    assert!(matches!(
+        doc.set_benchwork(BenchworkChanges {
+            joist_spacing: Some(-1.0),
+            ..Default::default()
+        }),
+        Err(OpError::InvalidSetting(_))
+    ));
+    let grid = doc
+        .set_benchwork(BenchworkChanges {
+            style: Some(railcraft_core::BenchStyle::OpenGrid),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(grid.cut_list.iter().any(|c| c.part == "Riser"));
+    assert!(grid.cut_list.iter().all(|c| c.part != "Top"));
+    let parts = doc.benchwork_view(true).parts.unwrap();
+    assert_eq!(parts.len(), grid.part_count);
+}

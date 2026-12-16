@@ -3,8 +3,8 @@
 use crate::selection::Selection;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2};
 use railcraft_core::{
-    Color, HeightConflict, LayerKind, Layout, PieceId, PlacedPiece, Shape, ShapeKind, glam::DVec2,
-    snap::free_connectors,
+    BenchPart, BenchPartKind, Benchwork, Color, HeightConflict, LayerKind, Layout, PieceGeometry, PieceId,
+    PlacedPiece, Pose, Shape, ShapeKind, glam::DVec2, snap::free_connectors,
 };
 use railcraft_document::{Document, EndRef, ShapeGeometry};
 
@@ -124,6 +124,8 @@ pub struct CanvasState {
     pub show_heights: bool,
     /// Show each piece's article number, whatever the colour mode.
     pub show_articles: bool,
+    /// Draw the generated benchwork under the track.
+    pub show_benchwork: bool,
     /// Pointer position in layout mm, for the status bar.
     pub hover: Option<DVec2>,
     /// Piece under the pointer.
@@ -141,6 +143,7 @@ impl Default for CanvasState {
             box_select: false,
             show_heights: false,
             show_articles: false,
+            show_benchwork: true,
             hover: None,
             hover_piece: None,
         }
@@ -171,7 +174,12 @@ pub enum CanvasEvent {
         at: DVec2,
         additive: bool,
     },
-    SelectEnd(EndRef),
+    /// An open end was clicked; with `additive` (Shift) it becomes the
+    /// second end of a connection.
+    SelectEnd {
+        end: EndRef,
+        additive: bool,
+    },
     SelectShape {
         id: u64,
         additive: bool,
@@ -220,6 +228,7 @@ pub fn show(
     doc: &Document,
     sel: &Selection,
     gauge: f64,
+    preview: &[(PieceGeometry, Pose)],
 ) -> Vec<CanvasEvent> {
     let layout = doc.layout();
     let report = doc.heights();
@@ -319,8 +328,8 @@ pub fn show(
             if response.clicked()
                 && let Some(w) = response.interact_pointer_pos().map(world_at)
             {
-                if let Some(end) = end_at(w).filter(|_| !additive) {
-                    events.push(CanvasEvent::SelectEnd(end));
+                if let Some(end) = end_at(w) {
+                    events.push(CanvasEvent::SelectEnd { end, additive });
                 } else if let Some(id) = layout.hit_test_where(w, tolerance, editable) {
                     events.push(CanvasEvent::SelectPiece {
                         id: id.0,
@@ -398,6 +407,10 @@ pub fn show(
     };
     let (lo, hi) = report.range();
     let conflicted: Vec<PieceId> = report.conflicts.iter().flat_map(|c| c.pieces()).collect();
+
+    if state.show_benchwork {
+        draw_benchwork(&painter, rect, view, doc.benchwork());
+    }
 
     for layer in layout.draw_order() {
         if !layer.visible {
@@ -493,13 +506,45 @@ pub fn show(
             painter.circle_stroke(p, 9.0, Stroke::new(2.5, CONFLICT));
         }
     }
+    // Planned connection, not laid yet.
+    let bed_px = (bed_width as f32 * view.scale).max(3.0);
+    for (geometry, pose) in preview {
+        for path in geometry.paths() {
+            let pts: Vec<Pos2> = path
+                .points(5.0)
+                .iter()
+                .map(|&p| view.to_screen(rect, pose.transform_point(p)))
+                .collect();
+            painter.add(egui::Shape::line(
+                pts.clone(),
+                Stroke::new(bed_px, SELECTED.gamma_multiply(0.28)),
+            ));
+            painter.extend(egui::Shape::dashed_line(
+                &pts,
+                Stroke::new(1.5, SELECTED),
+                6.0,
+                4.0,
+            ));
+        }
+        for c in geometry.connectors() {
+            let c = pose.transform(c);
+            let across = DVec2::from_angle(c.heading).perp() * (bed_width / 2.0);
+            painter.line_segment(
+                [
+                    view.to_screen(rect, c.pos - across),
+                    view.to_screen(rect, c.pos + across),
+                ],
+                Stroke::new(1.5, SELECTED),
+            );
+        }
+    }
     for &(id, connector, c) in &open_ends {
         let p = view.to_screen(rect, c.pos);
         let end = EndRef {
             piece: id.0,
             connector,
         };
-        if sel.end == Some(end) {
+        if sel.end == Some(end) || sel.other_end == Some(end) {
             let dir = DVec2::from_angle(c.heading);
             let tip = view.to_screen(rect, c.pos + dir * (30.0 / view.scale as f64).min(60.0));
             painter.arrow(p, tip - p, Stroke::new(2.5, SELECTED));
@@ -654,6 +699,85 @@ fn draw_track(
                 joint,
             );
         }
+    }
+}
+
+/// The generated benchwork, seen from above: modules (table top or open
+/// frame), legs, roadbed outlines and risers, and warning markers.
+fn draw_benchwork(painter: &egui::Painter, rect: egui::Rect, view: &View, bench: &Benchwork) {
+    const TOP: Color32 = Color32::from_rgb(58, 48, 38);
+    const FRAME: Color32 = Color32::from_rgb(150, 112, 72);
+    const LEG: Color32 = Color32::from_rgb(105, 76, 48);
+    const ROADBED: Color32 = Color32::from_rgb(205, 170, 120);
+    const RISER: Color32 = Color32::from_rgb(190, 140, 80);
+    let pts = |outline: &[DVec2]| {
+        outline
+            .iter()
+            .map(|&p| view.to_screen(rect, p))
+            .collect::<Vec<Pos2>>()
+    };
+    let order = |k: BenchPartKind| match k {
+        BenchPartKind::Top => 0,
+        BenchPartKind::SideBeam | BenchPartKind::EndBeam | BenchPartKind::Joist => 1,
+        BenchPartKind::Leg => 2,
+        BenchPartKind::Riser => 3,
+        BenchPartKind::Roadbed => 4,
+    };
+    let mut parts: Vec<&BenchPart> = bench.parts.iter().collect();
+    parts.sort_by_key(|p| order(p.kind));
+    for part in parts {
+        let outline = pts(&part.outline);
+        match part.kind {
+            BenchPartKind::Top => {
+                painter.add(egui::Shape::convex_polygon(outline, TOP, Stroke::NONE));
+            }
+            BenchPartKind::SideBeam | BenchPartKind::EndBeam | BenchPartKind::Joist => {
+                painter.add(egui::Shape::convex_polygon(
+                    outline,
+                    FRAME.gamma_multiply(0.55),
+                    Stroke::new(1.0, FRAME),
+                ));
+            }
+            BenchPartKind::Leg => {
+                painter.add(egui::Shape::convex_polygon(outline, LEG, Stroke::new(1.0, FRAME)));
+            }
+            BenchPartKind::Riser => {
+                painter.add(egui::Shape::convex_polygon(outline, RISER, Stroke::NONE));
+            }
+            BenchPartKind::Roadbed => {
+                let stroke = Stroke::new(1.5, ROADBED);
+                painter.add(egui::Shape::closed_line(outline, stroke));
+                for hole in &part.holes {
+                    painter.add(egui::Shape::closed_line(pts(hole), stroke));
+                }
+            }
+        }
+    }
+    for m in &bench.modules {
+        let at = view.to_screen(rect, DVec2::new(m.min.x, m.max.y)) + Vec2::new(6.0, 4.0);
+        painter.text(
+            at,
+            egui::Align2::LEFT_TOP,
+            &m.name,
+            egui::FontId::proportional(11.0),
+            ROADBED.gamma_multiply(0.8),
+        );
+    }
+    for w in &bench.warnings {
+        let p = view.to_screen(rect, w.at);
+        painter.circle(
+            p,
+            8.0,
+            Color32::from_rgb(70, 50, 10),
+            Stroke::new(1.5, crate::theme::WARN),
+        );
+        painter.text(
+            p,
+            egui::Align2::CENTER_CENTER,
+            "!",
+            egui::FontId::proportional(11.0),
+            crate::theme::WARN,
+        );
     }
 }
 

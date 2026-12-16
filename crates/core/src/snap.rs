@@ -4,7 +4,7 @@ use glam::DVec2;
 use std::f64::consts::PI;
 
 /// Distance (mm) below which two connectors count as joined.
-pub const JOIN_TOLERANCE: f64 = 0.5;
+pub const JOIN_TOLERANCE: f64 = 1.0;
 
 /// Compute the pose for a piece so that its local connector `local`
 /// joins `target` (an outward-facing connector on the layout).

@@ -300,6 +300,9 @@ pub struct Layout {
     pub shapes: Vec<Shape>,
     #[serde(default)]
     pub height_rules: HeightRules,
+    /// How to build the benchwork (generated from the track; not stored).
+    #[serde(default)]
+    pub benchwork: crate::benchwork::BenchworkSettings,
     next_id: u64,
 }
 

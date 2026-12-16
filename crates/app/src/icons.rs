@@ -17,6 +17,7 @@ pub enum Icon {
     Layers,
     Blocks,
     Parts,
+    Bench,
     Close,
     Eye,
     EyeOff,
@@ -110,6 +111,12 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                 shapes.push(Shape::circle_filled(p(3.0, y), 1.2 * s, color));
                 shapes.push(line(&[(6.0, y), (14.0, y)]));
             }
+        }
+        Icon::Bench => {
+            shapes.push(closed(&[(1.5, 4.0), (14.5, 4.0), (14.5, 6.5), (1.5, 6.5)]));
+            shapes.push(line(&[(3.5, 6.5), (3.5, 14.5)]));
+            shapes.push(line(&[(12.5, 6.5), (12.5, 14.5)]));
+            shapes.push(line(&[(3.5, 10.5), (12.5, 10.5)]));
         }
         Icon::Close => {
             shapes.push(line(&[(4.0, 4.0), (12.0, 12.0)]));

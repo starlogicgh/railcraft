@@ -11,9 +11,9 @@ pub use views::*;
 
 use railcraft_catalog::{CatalogPiece, Category, TrackSystem, builtin_systems};
 use railcraft_core::{
-    BlockId, Color, HeightConflict, HeightReport, LayerId, LayerKind, Layout, PieceGeometry, PieceId,
-    PlacedPiece, Pose, Segment, ShapeId, Slips, attach_piece, flip_piece, heights, joined_to,
-    snap::free_connectors,
+    Benchwork, BlockId, Color, HeightConflict, HeightReport, LayerId, LayerKind, Layout, PieceGeometry,
+    PieceId, PlacedPiece, Pose, Segment, ShapeId, Slips, attach_piece, autoconnect, benchwork, flip_piece,
+    heights, joined_to, snap::free_connectors,
 };
 use railcraft_fileformat::{DesignFile, FileError};
 use std::collections::BTreeMap;
@@ -79,10 +79,16 @@ pub enum OpError {
     LayerNotEmpty { name: String, items: usize },
     #[error("invalid colour '{0}'; use \"#rrggbb\"")]
     InvalidColor(String),
+    #[error("{0}")]
+    NoConnection(String),
+    #[error("piece {piece} end {connector} is not an open end; get_layout lists open_ends")]
+    NotOpenEnd { piece: u64, connector: usize },
     #[error("no pieces given")]
     NoPieces,
     #[error("invalid shape: {0}")]
     InvalidShape(String),
+    #[error("invalid benchwork setting: {0}")]
+    InvalidSetting(String),
     #[error("the layout has never been saved: give a path")]
     NoPath,
     #[error(transparent)]
@@ -96,6 +102,7 @@ pub struct Document {
     dirty: bool,
     revision: u64,
     report: HeightReport,
+    bench: Benchwork,
 }
 
 impl Default for Document {
@@ -123,14 +130,17 @@ impl Document {
 
     fn with_layout(layout: Layout) -> Self {
         let report = heights::solve(&layout);
-        Self {
+        let mut doc = Self {
             systems: builtin_systems(),
             layout,
             path: None,
             dirty: false,
             revision: 0,
             report,
-        }
+            bench: Benchwork::default(),
+        };
+        doc.build_benchwork();
+        doc
     }
 
     pub fn shared(self) -> SharedDocument {
@@ -173,6 +183,26 @@ impl Document {
     fn touched(&mut self) {
         self.revision += 1;
         self.report = heights::solve(&self.layout);
+        self.build_benchwork();
+    }
+
+    fn build_benchwork(&mut self) {
+        let settings = self.layout.benchwork;
+        self.bench = if settings.enabled {
+            let systems = &self.systems;
+            let bed = |p: &PlacedPiece| {
+                let system = p.article.split_once('/').map_or("", |(s, _)| s);
+                systems.iter().find(|s| s.id == system).map_or(16.5, |s| s.gauge) * 2.4
+            };
+            benchwork::generate(&self.layout, &self.report, &settings, &bed)
+        } else {
+            Benchwork::default()
+        };
+    }
+
+    /// The generated benchwork (empty unless enabled).
+    pub fn benchwork(&self) -> &Benchwork {
+        &self.bench
     }
 
     fn system(&self, id: &str) -> Result<&TrackSystem, OpError> {
@@ -446,7 +476,10 @@ impl Document {
         let piece = self.catalog_piece(system, article)?.clone();
         let layer = self.track_layer(layer)?;
         let key = format!("{system}/{article}");
-        let by = attach_by.unwrap_or(0);
+        // By default a curve joined to a curve keeps bending the same way.
+        let by = attach_by
+            .or_else(|| attach_to.and_then(|end| self.follow_curve(&piece.geometry, end)))
+            .unwrap_or(0);
         let count = piece.geometry.connectors().len();
         if by >= count {
             return Err(OpError::UnknownNewConnector {
@@ -586,6 +619,316 @@ impl Document {
         };
         self.changed();
         view
+    }
+
+    /// For a curve joined to the end of a curve: the connector that makes
+    /// the new curve bend the same way as the one it continues.
+    fn follow_curve(&self, new: &PieceGeometry, end: EndRef) -> Option<usize> {
+        let PieceGeometry::Curve { angle: new_angle, .. } = *new else {
+            return None;
+        };
+        let target = self.layout.piece(PieceId(end.piece))?;
+        let PieceGeometry::Curve { angle, .. } = target.geometry else {
+            return None;
+        };
+        // Leaving the curve at connector 1 means it was travelled 0 → 1,
+        // which turns the way its angle says; leaving at 0 turns the other way.
+        let turns_left = (end.connector == 1) == (angle > 0.0);
+        Some(if turns_left == (new_angle > 0.0) { 0 } else { 1 })
+    }
+
+    /// The world connector of an open end, or why it isn't one.
+    fn open_end(&self, end: EndRef) -> Result<railcraft_core::Connector, OpError> {
+        let piece = self.placed(end.piece)?;
+        let connectors = piece.world_connectors();
+        let c = *connectors.get(end.connector).ok_or(OpError::UnknownConnector {
+            piece: end.piece,
+            connector: end.connector,
+            count: connectors.len(),
+        })?;
+        if joined_to(&self.layout, PieceId(end.piece), end.connector).is_some() {
+            return Err(OpError::NotOpenEnd {
+                piece: end.piece,
+                connector: end.connector,
+            });
+        }
+        Ok(c)
+    }
+
+    /// Work out the cleanest way to join two open ends with straights and
+    /// curves of a track system (default: the system of the `from` piece),
+    /// without changing the layout.
+    pub fn plan_connection(
+        &self,
+        from: EndRef,
+        to: EndRef,
+        system: Option<&str>,
+    ) -> Result<ConnectionPlan, OpError> {
+        let (plan, _) = self.plan_and_lay(from, to, system)?;
+        Ok(plan)
+    }
+
+    /// Join two open ends with the pieces `plan_connection` finds.
+    pub fn connect_ends(
+        &mut self,
+        from: EndRef,
+        to: EndRef,
+        system: Option<&str>,
+    ) -> Result<ConnectResult, OpError> {
+        let layer = self.placed(from.piece)?.layer;
+        self.check_unlocked(layer)?;
+        let (plan, laid) = self.plan_and_lay(from, to, system)?;
+        let ids: Vec<PieceId> = laid.pieces[self.layout.pieces.len()..]
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        self.layout = laid;
+        self.changed();
+        let last = *ids.last().expect("a plan has pieces");
+        let last_piece = self.placed(last.0)?;
+        let far = last_piece
+            .world_connectors()
+            .iter()
+            .position(|c| c.pos.distance(self.open_end_pos(to)) < railcraft_core::snap::JOIN_TOLERANCE);
+        let joined = far.is_some();
+        Ok(ConnectResult {
+            pieces: ids
+                .iter()
+                .map(|id| self.piece_view(id.0))
+                .collect::<Result<_, _>>()?,
+            gap_mm: plan.gap_mm,
+            joined,
+        })
+    }
+
+    fn open_end_pos(&self, end: EndRef) -> railcraft_core::glam::DVec2 {
+        self.layout
+            .piece(PieceId(end.piece))
+            .and_then(|p| p.world_connectors().get(end.connector).copied())
+            .map(|c| c.pos)
+            .unwrap_or_default()
+    }
+
+    /// The plan, and a copy of the layout with its pieces laid.
+    fn plan_and_lay(
+        &self,
+        from: EndRef,
+        to: EndRef,
+        system: Option<&str>,
+    ) -> Result<(ConnectionPlan, Layout), OpError> {
+        if from == to {
+            return Err(OpError::NoConnection("pick two different open ends".into()));
+        }
+        let a = self.open_end(from)?;
+        let b = self.open_end(to)?;
+        let system_id = match system {
+            Some(s) => s.to_owned(),
+            None => {
+                let article = &self.placed(from.piece)?.article;
+                article.split_once('/').map_or("", |(s, _)| s).to_owned()
+            }
+        };
+        let sys = self.system(&system_id)?;
+        let candidates: Vec<&CatalogPiece> = sys
+            .pieces
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.geometry,
+                    PieceGeometry::Straight { .. } | PieceGeometry::Curve { .. }
+                )
+            })
+            .collect();
+        let parts: Vec<autoconnect::FillPart> = candidates
+            .iter()
+            .map(|p| autoconnect::FillPart {
+                geometry: p.geometry.clone(),
+            })
+            .collect();
+        let fill = autoconnect::plan_fill(a, b, &parts, autoconnect::FillOptions::default()).map_err(|closest| {
+            let turn = railcraft_core::geometry::normalize_angle(b.heading + std::f64::consts::PI - a.heading)
+                .to_degrees()
+                .abs();
+            OpError::NoConnection(match closest {
+                Some(c) => format!(
+                    "no combination of {} straights and curves joins these ends: the closest leaves a {:.1} mm gap. \
+                     Move an end, or use flexible track",
+                    sys.name, c.gap
+                ),
+                None => format!(
+                    "the ends differ by {turn:.1}° in heading, which no combination of {} curves makes. \
+                     Move or turn an end, or use flexible track",
+                    sys.name
+                ),
+            })
+        })?;
+
+        // Lay the pieces on a copy to find where each goes.
+        let layer = self.placed(from.piece)?.layer;
+        let mut layout = self.layout.clone();
+        let mut at = (PieceId(from.piece), from.connector);
+        let mut pieces = Vec::with_capacity(fill.steps.len());
+        for step in &fill.steps {
+            let c = candidates[step.part];
+            let (by, out) = if step.reversed { (1, 0) } else { (0, 1) };
+            let key = format!("{}/{}", sys.id, c.article);
+            let id = attach_piece(&mut layout, key, c.geometry.clone(), by, at).ok_or_else(|| {
+                OpError::NoConnection("a planned piece could not be attached (overlapping track?)".into())
+            })?;
+            let placed = layout.piece_mut(id).expect("just added");
+            placed.layer = layer;
+            pieces.push(PlannedPiece {
+                system: sys.id.clone(),
+                article: c.article.clone(),
+                name: c.name.clone(),
+                attach_by: by,
+                x: round(placed.pose.pos.x),
+                y: round(placed.pose.pos.y),
+                rotation_deg: round(placed.pose.heading.to_degrees()),
+            });
+            at = (id, out);
+        }
+        let plan = ConnectionPlan {
+            from,
+            to,
+            system: sys.id.clone(),
+            pieces,
+            gap_mm: round(fill.gap),
+            heading_error_deg: round(fill.heading_error.to_degrees()),
+        };
+        Ok((plan, layout))
+    }
+
+    // --- Benchwork ------------------------------------------------------------------
+
+    /// The benchwork: modules, warnings and cut list, and every board when
+    /// `include_parts`.
+    pub fn benchwork_view(&self, include_parts: bool) -> BenchworkView {
+        let settings = self.layout.benchwork;
+        let b = &self.bench;
+        let module_name = |m: usize| b.modules.get(m).map(|m| m.name.clone()).unwrap_or_default();
+        BenchworkView {
+            settings,
+            modules: b
+                .modules
+                .iter()
+                .map(|m| ModuleView {
+                    name: m.name.clone(),
+                    x1: round(m.min.x),
+                    y1: round(m.min.y),
+                    x2: round(m.max.x),
+                    y2: round(m.max.y),
+                })
+                .collect(),
+            parts: include_parts.then(|| {
+                b.parts
+                    .iter()
+                    .map(|p| BenchPartView {
+                        kind: p.kind,
+                        module: module_name(p.module),
+                        outline: p.outline.iter().map(|v| [round(v.x), round(v.y)]).collect(),
+                        z_bottom: round(p.z_bottom),
+                        z_top: round(p.z_top),
+                        length: round(p.length),
+                        width: round(p.width),
+                        thickness: round(p.thickness),
+                        pieces: p.pieces.iter().map(|id| id.0).collect(),
+                    })
+                    .collect()
+            }),
+            part_count: b.parts.len(),
+            warnings: b
+                .warnings
+                .iter()
+                .map(|w| BenchWarningView {
+                    message: w.message.clone(),
+                    x: round(w.at.x),
+                    y: round(w.at.y),
+                    pieces: w.pieces.iter().map(|id| id.0).collect(),
+                })
+                .collect(),
+            cut_list: b
+                .cut_list(&settings)
+                .into_iter()
+                .map(|c| CutLineView {
+                    kind: c.kind,
+                    part: c.kind.name().to_owned(),
+                    material: c.material,
+                    length_mm: c.length,
+                    width_mm: c.width,
+                    count: c.count,
+                })
+                .collect(),
+            timber: b
+                .timber_totals(&settings)
+                .into_iter()
+                .map(|(material, mm)| TimberTotal {
+                    material,
+                    metres: (mm / 10.0).round() / 100.0,
+                })
+                .collect(),
+            plywood_m2: (b.sheet_area() * 100.0).round() / 100.0,
+        }
+    }
+
+    /// Change how the benchwork is built (and switch it on or off).
+    pub fn set_benchwork(&mut self, c: BenchworkChanges) -> Result<BenchworkView, OpError> {
+        let mut s = self.layout.benchwork;
+        if let Some(v) = c.enabled {
+            s.enabled = v;
+        }
+        if let Some(v) = c.style {
+            s.style = v;
+        }
+        let sizes: [(&str, Option<f64>, &mut f64, f64); 14] = [
+            ("top_height", c.top_height, &mut s.top_height, 100.0),
+            ("margin", c.margin, &mut s.margin, 0.0),
+            (
+                "max_module_length",
+                c.max_module_length,
+                &mut s.max_module_length,
+                200.0,
+            ),
+            (
+                "max_module_width",
+                c.max_module_width,
+                &mut s.max_module_width,
+                200.0,
+            ),
+            (
+                "timber_thickness",
+                c.timber_thickness,
+                &mut s.timber_thickness,
+                5.0,
+            ),
+            ("timber_depth", c.timber_depth, &mut s.timber_depth, 10.0),
+            ("joist_spacing", c.joist_spacing, &mut s.joist_spacing, 100.0),
+            ("leg_size", c.leg_size, &mut s.leg_size, 10.0),
+            ("leg_spacing", c.leg_spacing, &mut s.leg_spacing, 200.0),
+            ("sheet_thickness", c.sheet_thickness, &mut s.sheet_thickness, 3.0),
+            ("roadbed_margin", c.roadbed_margin, &mut s.roadbed_margin, 0.0),
+            ("grid_drop", c.grid_drop, &mut s.grid_drop, 0.0),
+            ("riser_spacing", c.riser_spacing, &mut s.riser_spacing, 50.0),
+            ("min_riser", c.min_riser, &mut s.min_riser, 0.0),
+        ];
+        for (name, value, field, min) in sizes {
+            if let Some(v) = value {
+                if !v.is_finite() || v < min {
+                    return Err(OpError::InvalidSetting(format!(
+                        "{name} must be at least {min} mm"
+                    )));
+                }
+                *field = v;
+            }
+        }
+        if s.max_module_width > s.max_module_length {
+            return Err(OpError::InvalidSetting(
+                "max_module_width can't be more than max_module_length".into(),
+            ));
+        }
+        self.layout.benchwork = s;
+        self.changed();
+        Ok(self.benchwork_view(false))
     }
 
     // --- Layers ------------------------------------------------------------------

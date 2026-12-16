@@ -11,6 +11,8 @@ pub struct Selection {
     pub shapes: BTreeSet<u64>,
     /// The open end a new piece from the library joins.
     pub end: Option<EndRef>,
+    /// A second open end, picked with Shift: the two ends to connect.
+    pub other_end: Option<EndRef>,
 }
 
 impl Selection {
@@ -35,6 +37,7 @@ impl Selection {
             pieces: [end.piece].into(),
             shapes: BTreeSet::new(),
             end: Some(end),
+            other_end: None,
         }
     }
 
@@ -51,6 +54,7 @@ impl Selection {
             self.pieces.insert(id);
         }
         self.end = None;
+        self.other_end = None;
     }
 
     pub fn toggle_shape(&mut self, id: u64) {
@@ -58,6 +62,7 @@ impl Selection {
             self.shapes.insert(id);
         }
         self.end = None;
+        self.other_end = None;
     }
 
     /// Drop anything that no longer exists (an agent may have deleted it),
@@ -70,6 +75,9 @@ impl Selection {
             && !is_open(doc, end)
         {
             self.end = None;
+        }
+        if self.end.is_none() || self.other_end.is_some_and(|e| !is_open(doc, e)) {
+            self.other_end = None;
         }
     }
 }
