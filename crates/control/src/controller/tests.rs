@@ -374,3 +374,52 @@ fn the_controller_runs_on_its_own_thread_with_a_simulator() {
         Some(&1)
     );
 }
+
+#[test]
+fn what_locos_do_is_logged_by_name() {
+    let mut c = running();
+    c.set_names([(V200, "V 200".to_owned())].into());
+    let drive = |c: &mut Controller, speed, direction| {
+        c.handle(
+            Request::Throttle {
+                loco: V200,
+                speed,
+                direction,
+            },
+            T,
+        )
+        .unwrap();
+    };
+    drive(&mut c, 350, Direction::Forward);
+    drive(&mut c, 400, Direction::Forward); // Not logged: still running.
+    drive(&mut c, 0, Direction::Forward);
+    drive(&mut c, 0, Direction::Reverse);
+    c.handle(
+        Request::Function {
+            loco: V200,
+            function: 0,
+            on: true,
+        },
+        T,
+    )
+    .unwrap();
+    c.on_station(
+        StationEvent::LocoSpeed {
+            loco: V200,
+            speed: 200,
+        },
+        T,
+    );
+    let texts: Vec<String> = c.snapshot().log.into_iter().map(|e| e.text).collect();
+    let tail = &texts[texts.len() - 5..];
+    assert_eq!(
+        tail,
+        [
+            "V 200 starts forward at 35 %.",
+            "V 200 stops.",
+            "V 200 turns to reverse.",
+            "V 200: F0 on.",
+            "V 200 starts reverse at 20 % on the handheld.",
+        ]
+    );
+}

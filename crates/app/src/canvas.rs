@@ -2,6 +2,7 @@
 
 use crate::selection::Selection;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2};
+use railcraft_control::SwitchState;
 use railcraft_core::{
     BenchLayer, BenchPart, BenchPartKind, Benchwork, Color, HeightConflict, Layer, LayerKind, Layout,
     PieceGeometry, PieceId, PlacedPiece, Pose, Shape, ShapeKind, glam::DVec2, snap::free_connectors,
@@ -186,6 +187,8 @@ pub enum CanvasEvent {
     },
     ClearSelection,
     AddShape(ShapeGeometry),
+    /// Operating: a turnout or slip was clicked; set it to its next position.
+    ToggleSwitch(u64),
 }
 
 fn c32(c: Color) -> Color32 {
@@ -224,6 +227,7 @@ pub fn show(
     sel: &Selection,
     gauge: f64,
     preview: &[(PieceGeometry, Pose)],
+    operate: Option<&[SwitchState]>,
 ) -> Vec<CanvasEvent> {
     let layout = doc.layout();
     let report = doc.heights();
@@ -275,10 +279,18 @@ pub fn show(
                 connector,
             })
     };
-    let hovered_piece = match state.tool {
-        Tool::Select => pointer_world.and_then(|w| layout.hit_test_where(w, tolerance, editable)),
+    let is_switch = |id: PieceId| operate.is_some_and(|o| o.iter().any(|s| s.piece == id.0));
+    let hovered_piece = match (state.tool, operate) {
+        // Operating: only turnouts react to the pointer.
+        (_, Some(_)) => pointer_world
+            .and_then(|w| layout.hit_test_where(w, tolerance, |p| layout.is_visible(p.layer)))
+            .filter(|&id| is_switch(id)),
+        (Tool::Select, None) => pointer_world.and_then(|w| layout.hit_test_where(w, tolerance, editable)),
         _ => None,
     };
+    if hovered_piece.is_some() && operate.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let hovered_end = match state.tool {
         Tool::Select => pointer_world.and_then(end_at),
         _ => None,
@@ -287,6 +299,13 @@ pub fn show(
     // --- Tools ----------------------------------------------------------------------
     let world_at = |p: Pos2| view.to_world(rect, p);
     match state.tool {
+        _ if operate.is_some() => {
+            if response.clicked()
+                && let Some(id) = hovered_piece
+            {
+                events.push(CanvasEvent::ToggleSwitch(id.0));
+            }
+        }
         Tool::Select => {
             if response.drag_started_by(egui::PointerButton::Primary) && modifiers.shift {
                 state.box_select = true;
@@ -479,6 +498,10 @@ pub fn show(
         );
     }
 
+    if let Some(switches) = operate {
+        draw_switch_states(&painter, rect, view, layout, switches, bed_width);
+    }
+
     // Overlays: block names, heights, conflicts, open and selected ends.
     if state.color_mode == ColorMode::Block {
         for block in &layout.blocks {
@@ -643,6 +666,57 @@ fn draw_height_labels(
             let r = egui::Rect::from_center_size(anchor, galley.size() + Vec2::new(6.0, 2.0));
             painter.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(18, 19, 22, 215));
             painter.galley(r.min + Vec2::new(3.0, 1.0), galley, color);
+        }
+    }
+}
+
+/// Operating: the route each turnout is set to, in green; amber while it
+/// is switching; an amber ring when its position is unknown, a grey one
+/// when it has no decoder address.
+fn draw_switch_states(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view: &View,
+    layout: &Layout,
+    switches: &[SwitchState],
+    bed_width: f64,
+) {
+    let width = (bed_width as f32 * view.scale * 0.45).max(2.5);
+    for s in switches {
+        let Some(piece) = layout.piece(PieceId(s.piece)) else {
+            continue;
+        };
+        if !layout.is_visible(piece.layer) {
+            continue;
+        }
+        let positions = railcraft_core::switches::positions(&piece.geometry);
+        let paths = piece.world_paths(5.0);
+        let shown = s.moving_to_index.or(s.position_index);
+        let color = if s.moving_to_index.is_some() {
+            crate::theme::warn()
+        } else {
+            crate::theme::ok()
+        };
+        if let Some(position) = shown.and_then(|i| positions.get(i)) {
+            for &route in &position.routes {
+                if let Some(pts) = paths.get(route) {
+                    let pts: Vec<Pos2> = pts.iter().map(|&p| view.to_screen(rect, p)).collect();
+                    painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
+                }
+            }
+        }
+        if s.position_index.is_none() && s.moving_to_index.is_none() || !s.has_decoder {
+            let c = if s.has_decoder {
+                crate::theme::warn()
+            } else {
+                crate::theme::text_weak()
+            };
+            let at = view.to_screen(rect, piece.pose.pos);
+            painter.circle_stroke(at, (width * 1.6).max(6.0), Stroke::new(2.0, c));
+        }
+        if s.locked_by.is_some() {
+            let at = view.to_screen(rect, piece.pose.pos);
+            painter.circle_filled(at, 3.0, crate::theme::accent());
         }
     }
 }

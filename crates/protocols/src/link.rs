@@ -64,16 +64,18 @@ fn run(station: &mut dyn Station, rx: &Receiver<Message>, sink: &mut dyn FnMut(S
             retry_at.saturating_sub(now).min(POLL * 20)
         };
         match rx.recv_timeout(wait) {
-            Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+            Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                return flush(station, &mut queue, connected);
+            }
             Ok(Message::Command(c)) => queue.push(c),
             Err(RecvTimeoutError::Timeout) => {}
         }
         loop {
             match rx.try_recv() {
                 Ok(Message::Command(c)) => queue.push(c),
-                Ok(Message::Stop) => return,
+                Ok(Message::Stop) => return flush(station, &mut queue, connected),
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return,
+                Err(mpsc::TryRecvError::Disconnected) => return flush(station, &mut queue, connected),
             }
         }
 
@@ -146,6 +148,19 @@ fn run(station: &mut dyn Station, rx: &Receiver<Message>, sink: &mut dyn FnMut(S
                     reason: e.to_string(),
                 });
             }
+        }
+    }
+}
+
+/// Closing: send the stop and power commands still waiting, so an
+/// emergency stop sent just before closing still arrives.
+fn flush(station: &mut dyn Station, queue: &mut CommandQueue, connected: bool) {
+    if !connected {
+        return;
+    }
+    while let Some(c) = queue.next(Duration::ZERO) {
+        if matches!(c, Command::EmergencyStop | Command::Power(_)) {
+            station.send(&c).ok();
         }
     }
 }

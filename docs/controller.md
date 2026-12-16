@@ -317,6 +317,40 @@ The plan was:
 4. **`crates/control`**: the core, its requests, snapshot and event log, and
    the simulator.
 
+## Next: trains on the layout and destinations
+
+Agreed after trying the first Operate mode:
+
+- **Window**: operating controls on the left (power, STOP, running trains, a
+  loco finder with one cab, turnouts, log). The right side is kept for
+  routes and automatic operation.
+- **Running list**: every train that moves (by hand, by a destination, or by
+  automation) shows there with its speed and the block it is in; it leaves
+  the list when it stops.
+- **Placing**: a loco or a set from the collection (loco plus cars; the
+  length comes from the cars) is placed on a block by clicking the block,
+  facing a direction. Each item is on the layout once. Positions are kept in
+  the operating file.
+- **Simulator**: placed trains move along the real track at their speed
+  (scale km/h from the speed step), follow the turnouts, and occupy blocks
+  as they go, as if each block had one occupancy section. Driving off the
+  end of the track or onto a turnout set the wrong way stops everything with
+  an alarm.
+- **Block tracking**: the controller follows each train from block to block;
+  occupied and reserved blocks show on the plan with the train's name.
+- **Manual protection**: a train driven by hand towards a block that is
+  occupied or reserved stops before it, with a message ("waiting: Station
+  track 1 is occupied by V 200"), and drives on by itself once it is free.
+- **Destinations**: select a train, "Send to…", then click a block on the
+  plan or pick one from a list (or a kind: "any free station track"). The
+  controller finds the route over the block graph, reserves it ahead, sets
+  the turnouts, drives, brakes and stops in the destination. If the route is
+  blocked it says what it is waiting for and goes when it is free. MCP: the
+  same as tools (`place_train`, `send_train`, …).
+
+Then: block settings for real feedback (contacts per block, for the Gleisbox
+with s88), and automatic operation (schedules) in the right-hand panel.
+
 ## Plan
 
 ### Phases

@@ -52,7 +52,7 @@ pub enum Refusal {
     #[error("piece {piece} has no position {position}; it has {available}")]
     UnknownPosition {
         piece: u64,
-        position: usize,
+        position: String,
         available: String,
     },
     #[error("piece {piece} is locked by {by}")]
@@ -61,6 +61,10 @@ pub enum Refusal {
     Invalid(String),
     #[error("the controller did not answer in time")]
     NoAnswer,
+    #[error("not operating; start operating first (start_operating, or Operate → Connect)")]
+    NotOperating,
+    #[error("{0}")]
+    UnknownLoco(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +98,8 @@ pub struct Controller {
     log: VecDeque<LogEntry>,
     next_seq: u64,
     revision: u64,
+    /// Loco names for the log (from the train collection).
+    names: BTreeMap<LocoAddress, String>,
     outbox: Vec<Command>,
     state_changed: bool,
 }
@@ -129,6 +135,7 @@ impl Controller {
             log: VecDeque::new(),
             next_seq: 1,
             revision: 1,
+            names: BTreeMap::new(),
             outbox: Vec::new(),
             state_changed: false,
         }
@@ -181,8 +188,11 @@ impl Controller {
                 if !on {
                     self.stop_all(now);
                 }
+                // Switching on is logged when the station confirms it.
                 let text = format!("Track power {}.", if on { "on" } else { "off" });
-                self.log(now, LogKind::Info, text.clone());
+                if !on {
+                    self.log(now, LogKind::Info, text.clone());
+                }
                 Ok(text)
             }
             Request::SetSwitch { piece, position } => self.set_switch(piece, position, now),
@@ -196,15 +206,12 @@ impl Controller {
                 if speed > MAX_SPEED {
                     return Err(Refusal::Invalid(format!("speed is 0–{MAX_SPEED}, not {speed}")));
                 }
-                let l = self.locos.entry(loco).or_default();
-                l.speed = speed;
-                l.direction = direction;
+                self.loco_changed(loco, Some(speed), Some(direction), "", now);
                 self.outbox.push(Command::LocoSpeed {
                     loco,
                     speed,
                     direction,
                 });
-                self.changed();
                 Ok(format!("{loco}: speed {speed}, {direction:?}.").to_lowercase())
             }
             Request::Function { loco, function, on } => {
@@ -215,9 +222,8 @@ impl Controller {
                         "functions are F0–F{MAX_FUNCTION}, not F{function}"
                     )));
                 }
-                self.locos.entry(loco).or_default().functions.insert(function, on);
+                self.function_changed(loco, function, on, "", now);
                 self.outbox.push(Command::LocoFunction { loco, function, on });
-                self.changed();
                 Ok(format!("{loco}: F{function} {}.", if on { "on" } else { "off" }))
             }
         }
@@ -248,7 +254,7 @@ impl Controller {
         let Some(name) = config.positions.get(position).map(|p| p.name.clone()) else {
             return Err(Refusal::UnknownPosition {
                 piece,
-                position,
+                position: position.to_string(),
                 available: config
                     .positions
                     .iter()
@@ -288,6 +294,71 @@ impl Controller {
         let text = format!("Switching piece {piece} to {name}.");
         self.log(now, LogKind::Info, text.clone());
         Ok(text)
+    }
+
+    /// Names to use for locos in the log.
+    pub fn set_names(&mut self, names: BTreeMap<LocoAddress, String>) {
+        self.names = names;
+    }
+
+    fn name(&self, loco: LocoAddress) -> String {
+        self.names.get(&loco).cloned().unwrap_or_else(|| loco.to_string())
+    }
+
+    /// Apply a new speed and/or direction and log what it means: starting,
+    /// stopping, turning round. Speed changes while running aren't logged.
+    fn loco_changed(
+        &mut self,
+        loco: LocoAddress,
+        speed: Option<u16>,
+        direction: Option<Direction>,
+        source: &str,
+        now: Duration,
+    ) {
+        let old = self.locos.get(&loco).cloned().unwrap_or_default();
+        let l = self.locos.entry(loco).or_default();
+        if let Some(s) = speed {
+            l.speed = s;
+        }
+        if let Some(d) = direction {
+            l.direction = d;
+        }
+        let new = l.clone();
+        self.changed();
+        let name = self.name(loco);
+        let way = |d: Direction| match d {
+            Direction::Forward => "forward",
+            Direction::Reverse => "reverse",
+        };
+        let percent = |s: u16| (s as f64 / MAX_SPEED as f64 * 100.0).round();
+        let text = if old.speed == 0 && new.speed > 0 {
+            format!(
+                "{name} starts {} at {:.0} %{source}.",
+                way(new.direction),
+                percent(new.speed)
+            )
+        } else if old.speed > 0 && new.speed == 0 {
+            format!("{name} stops{source}.")
+        } else if old.direction != new.direction {
+            format!("{name} turns to {}{source}.", way(new.direction))
+        } else {
+            return;
+        };
+        self.log(now, LogKind::Info, text);
+    }
+
+    fn function_changed(&mut self, loco: LocoAddress, function: u8, on: bool, source: &str, now: Duration) {
+        let l = self.locos.entry(loco).or_default();
+        let was = l.functions.insert(function, on).unwrap_or(false);
+        self.changed();
+        if was != on {
+            let name = self.name(loco);
+            self.log(
+                now,
+                LogKind::Info,
+                format!("{name}: F{function} {}{source}.", if on { "on" } else { "off" }),
+            );
+        }
     }
 
     /// Hold a switch for `owner` (a train's route): nobody can switch it
@@ -380,16 +451,14 @@ impl Controller {
                 }
             }
             StationEvent::LocoSpeed { loco, speed } => {
-                self.locos.entry(loco).or_default().speed = speed.min(MAX_SPEED);
+                self.loco_changed(loco, Some(speed.min(MAX_SPEED)), None, " on the handheld", now);
             }
             StationEvent::LocoDirection { loco, direction } => {
-                let l = self.locos.entry(loco).or_default();
-                l.direction = direction;
                 // Märklin decoders stop when the direction changes.
-                l.speed = 0;
+                self.loco_changed(loco, Some(0), Some(direction), " on the handheld", now);
             }
             StationEvent::LocoFunction { loco, function, on } => {
-                self.locos.entry(loco).or_default().functions.insert(function, on);
+                self.function_changed(loco, function, on, " on the handheld", now);
             }
             StationEvent::Feedback {
                 module,
@@ -477,7 +546,9 @@ impl Controller {
                         article: c.article.clone(),
                         positions: c.positions.iter().map(|p| p.name.clone()).collect(),
                         position: s.position.and_then(name),
-                        moving_to: s.moving.and_then(|m| name(m.target)),
+                        position_index: s.position,
+                        moving_to: s.moving.as_ref().and_then(|m| name(m.target)),
+                        moving_to_index: s.moving.map(|m| m.target),
                         locked_by: s.locked_by,
                         has_decoder: c.control.is_some(),
                     }

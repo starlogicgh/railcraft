@@ -111,7 +111,7 @@ impl TrainsApp {
         let start = std::env::args()
             .nth(1)
             .map(PathBuf::from)
-            .or_else(last_collection);
+            .or_else(railcraft_roster::last_collection);
         if let Some(path) = start.filter(|p| p.is_file()) {
             let r = app.lock().open(&path);
             app.report(r);
@@ -769,7 +769,7 @@ impl TrainsApp {
         self.listed = None;
         self.photos.clear();
         self.message = None;
-        remember_collection(path);
+        railcraft_roster::remember_collection(path);
     }
 }
 
@@ -842,25 +842,6 @@ impl eframe::App for TrainsApp {
         if let Some(p) = self.pending.take() {
             self.run_pending(p);
         }
-    }
-}
-
-// --- The last collection, reopened at start --------------------------------------------
-
-fn settings_file() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    Some(PathBuf::from(home).join(".railcraft-trains"))
-}
-
-fn last_collection() -> Option<PathBuf> {
-    let text = std::fs::read_to_string(settings_file()?).ok()?;
-    Some(PathBuf::from(text.trim()))
-}
-
-fn remember_collection(path: &Path) {
-    if let Some(f) = settings_file() {
-        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-        std::fs::write(f, path.display().to_string()).ok();
     }
 }
 

@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 railcraft-core.workspace = true
 railcraft-catalog.workspace = true
+railcraft-control.workspace = true
+railcraft-roster.workspace = true
 railcraft-document.workspace = true
 railcraft-mcp.workspace = true
 railcraft-ui.workspace = true

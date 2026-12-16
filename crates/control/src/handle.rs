@@ -2,7 +2,8 @@
 
 use crate::{ControlConfig, Controller, Refusal, Request, Snapshot};
 use railcraft_fileformat::OperatingState;
-use railcraft_protocols::{Station, StationEvent, StationLink};
+use railcraft_protocols::{LocoAddress, Station, StationEvent, StationLink};
+use std::collections::BTreeMap;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
@@ -10,8 +11,9 @@ use std::time::{Duration, Instant};
 
 /// How long a request may wait for the controller's answer.
 const ANSWER: Duration = Duration::from_secs(2);
-/// Changes to the operating state are saved this long after the last one.
-const SAVE_AFTER: Duration = Duration::from_millis(500);
+/// Changes to the operating state are saved this long after the last one
+/// (short: the window may be closed at any moment).
+const SAVE_AFTER: Duration = Duration::from_millis(100);
 /// The controller's heartbeat (for timed work: braking, estimates).
 const TICK: Duration = Duration::from_millis(50);
 
@@ -19,6 +21,7 @@ enum Message {
     Request(Request, Sender<Result<String, Refusal>>),
     Station(StationEvent),
     Reconfigure(ControlConfig),
+    Names(BTreeMap<LocoAddress, String>),
     Stop,
 }
 
@@ -59,9 +62,10 @@ impl ControllerHandle {
                 loop {
                     let message = rx.recv_timeout(TICK);
                     let now = start.elapsed();
+                    let mut answer = None;
                     let stop = match message {
                         Ok(Message::Request(r, reply)) => {
-                            reply.send(controller.handle(r, now)).ok();
+                            answer = Some((reply, controller.handle(r, now)));
                             false
                         }
                         Ok(Message::Station(e)) => {
@@ -70,6 +74,10 @@ impl ControllerHandle {
                         }
                         Ok(Message::Reconfigure(c)) => {
                             controller.reconfigure(c);
+                            false
+                        }
+                        Ok(Message::Names(n)) => {
+                            controller.set_names(n);
                             false
                         }
                         Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => true,
@@ -89,6 +97,10 @@ impl ControllerHandle {
                         published = controller.revision();
                         *shared.write().expect("snapshot") = Arc::new(controller.snapshot());
                         notify();
+                    }
+                    // Answer once the snapshot shows the change.
+                    if let Some((reply, result)) = answer {
+                        reply.send(result).ok();
                     }
                     if stop {
                         return;
@@ -115,6 +127,11 @@ impl ControllerHandle {
     /// The latest picture of the layout; never blocks on the controller.
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.snapshot.read().expect("snapshot").clone()
+    }
+
+    /// Loco names to use in the log.
+    pub fn set_names(&self, names: BTreeMap<LocoAddress, String>) {
+        self.tx.send(Message::Names(names)).ok();
     }
 
     /// The layout changed in the designer.

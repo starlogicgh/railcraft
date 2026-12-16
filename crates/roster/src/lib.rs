@@ -1931,3 +1931,26 @@ fn rebuild_table(conn: &mut Connection, version: i32, tables: &[(&str, &[(&str, 
     tx.commit()?;
     Ok(())
 }
+
+// --- The collection last opened -----------------------------------------------------------
+
+/// Where the train library remembers the collection it had open, so the
+/// designer and controller find the same trains.
+fn settings_file() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".railcraft-trains"))
+}
+
+/// The collection the train library had open last.
+pub fn last_collection() -> Option<PathBuf> {
+    let text = std::fs::read_to_string(settings_file()?).ok()?;
+    let path = PathBuf::from(text.trim());
+    (!text.trim().is_empty()).then_some(path)
+}
+
+pub fn remember_collection(path: &Path) {
+    if let Some(f) = settings_file() {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        std::fs::write(f, path.display().to_string()).ok();
+    }
+}

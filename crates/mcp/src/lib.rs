@@ -27,6 +27,10 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
+pub use railcraft_control;
+use railcraft_control::{
+    Direction as Travel, Operation, OperationView, Refusal, Request, SharedOperation, StationChoice,
+};
 pub use railcraft_document;
 pub use railcraft_roster;
 
@@ -64,7 +68,15 @@ layers (frame, table top, risers, roadbed, trackbed = cork underlay): hide, lock
 with update_layer and move_layer, but they can't be drawn on or deleted. \
 Turnouts and slips get their accessory decoder address(es) with set_switch_control; \
 get_layout shows each switch piece's positions (straight, diverging, left, right) and settings. \
-The human user sees every change live in the RailCraft window.";
+The human user sees every change live in the RailCraft window.
+
+Operating (driving trains): start_operating connects to a command station (simulator for now) \
+and get_operation shows power, turnouts, locos (from the train collection, with their functions) \
+and a log; pass log_since to get only new entries. set_power switches track power; nothing \
+moves while it is off. drive sets a loco's speed in percent (by name, collection id or address \
+like \"MM 21\"); set_function by number or role (horn, headlights); set_switch sets a turnout \
+by position name. Requests go through the same safety checks as the window and are refused \
+with a reason (power off, turnout locked). emergency_stop always works and switches the track off.";
 
 /// Called after every change, e.g. to make the GUI redraw.
 pub type OnChange = Arc<dyn Fn() + Send + Sync>;
@@ -72,6 +84,7 @@ pub type OnChange = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone)]
 pub struct RailCraftServer {
     doc: SharedDocument,
+    op: SharedOperation,
     on_change: Option<OnChange>,
 }
 
@@ -226,6 +239,53 @@ pub struct SetSwitchParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct StartOperatingParams {
+    /// simulator (default): a pretend command station.
+    pub station: Option<StationChoice>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetOperationParams {
+    /// Only log entries after this seq (from an earlier call).
+    pub log_since: Option<u64>,
+    /// Read the locos from the train collection again.
+    #[serde(default)]
+    pub reload_locos: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PowerParams {
+    pub on: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetSwitchStateParams {
+    /// Piece id of the turnout or slip.
+    pub piece: u64,
+    /// Position name (straight, diverging, left, right) or index.
+    pub position: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DriveParams {
+    /// Loco name (or a unique part), collection id, or address like "MM 21".
+    pub loco: String,
+    /// 0 (stop) to 100.
+    pub speed_percent: f64,
+    /// forward or reverse; leave out to keep the direction.
+    pub direction: Option<Travel>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FunctionParams {
+    /// Loco name (or a unique part), collection id, or address like "MM 21".
+    pub loco: String,
+    /// Number ("F0", "3") or role (headlights, horn, telex_front…).
+    pub function: String,
+    pub on: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SetSupportParams {
     /// Piece ids from get_layout.
     pub pieces: Vec<u64>,
@@ -355,8 +415,28 @@ type ToolResult<T> = Result<Json<T>, String>;
 
 #[tool_router]
 impl RailCraftServer {
+    /// A server with its own operation, without a train collection.
     pub fn new(doc: SharedDocument, on_change: Option<OnChange>) -> Self {
-        Self { doc, on_change }
+        let notify = on_change.clone();
+        let op = Operation::new(
+            None,
+            Arc::new(move || {
+                if let Some(n) = &notify {
+                    n();
+                }
+            }),
+        )
+        .shared();
+        Self::with_operation(doc, op, on_change)
+    }
+
+    /// A server that shares the operation with the window.
+    pub fn with_operation(doc: SharedDocument, op: SharedOperation, on_change: Option<OnChange>) -> Self {
+        Self { doc, op, on_change }
+    }
+
+    fn operate(&self, f: impl FnOnce(&Operation) -> Result<String, Refusal>) -> Result<String, String> {
+        f(&self.op).map_err(|e| e.to_string())
     }
 
     /// Run `f` on the document. `changes` marks operations that edit it.
@@ -367,7 +447,12 @@ impl RailCraftServer {
     ) -> Result<T, String> {
         let result = {
             let mut doc = self.doc.lock().map_err(|_| "document lock poisoned".to_owned())?;
-            f(&mut doc).map_err(|e| e.to_string())
+            let result = f(&mut doc).map_err(|e| e.to_string());
+            if changes && result.is_ok() {
+                // Operating follows the layout (turnout settings).
+                self.op.reconfigure(doc.layout());
+            }
+            result
         };
         if changes
             && result.is_ok()
@@ -648,6 +733,76 @@ impl RailCraftServer {
             None => format!("Removed the switch settings of piece {}.", p.piece),
         };
         self.done(|d| d.set_switch_control(p.piece, control), message)
+    }
+
+    // --- Operating ---
+
+    #[tool(
+        description = "Start operating the open layout with a command station (station: simulator). Turnout positions saved with the layout are restored. Track power starts off: switch it on with set_power."
+    )]
+    async fn start_operating(
+        &self,
+        Parameters(p): Parameters<StartOperatingParams>,
+    ) -> Result<String, String> {
+        let doc = self.doc.lock().map_err(|_| "document lock poisoned".to_owned())?;
+        Ok(self
+            .op
+            .start(doc.layout(), doc.path(), p.station.unwrap_or_default()))
+    }
+
+    #[tool(description = "Stop operating: track power off, command station disconnected.")]
+    async fn stop_operating(&self) -> Result<String, String> {
+        Ok(self.op.stop())
+    }
+
+    #[tool(
+        description = "Operating state: command station, track power, turnouts (positions, where they stand, locked), locos (from the train collection: address, speed %, direction, functions with roles) and the log. log_since gives only log entries after that seq.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_operation(
+        &self,
+        Parameters(p): Parameters<GetOperationParams>,
+    ) -> ToolResult<OperationView> {
+        if p.reload_locos {
+            self.op.reload_locos();
+        }
+        Ok(Json(self.op.view(p.log_since.unwrap_or(0))))
+    }
+
+    #[tool(description = "Switch track power on or off. Off stops every loco.")]
+    async fn set_power(&self, Parameters(p): Parameters<PowerParams>) -> Result<String, String> {
+        self.operate(|op| op.request(Request::Power(p.on)))
+    }
+
+    #[tool(
+        description = "Emergency stop: the track is switched off at once and every train stands still. Always accepted."
+    )]
+    async fn emergency_stop(&self) -> Result<String, String> {
+        if !self.op.is_running() {
+            return Ok("Not operating: nothing is running.".into());
+        }
+        self.operate(|op| op.request(Request::EmergencyStop))
+    }
+
+    #[tool(
+        description = "Set a turnout or slip (piece id from get_operation's switches) to a position by name (straight, diverging, left, right) or index. Refused when locked, without a decoder address, or with power off."
+    )]
+    async fn set_switch(&self, Parameters(p): Parameters<SetSwitchStateParams>) -> Result<String, String> {
+        self.operate(|op| op.set_switch(p.piece, &p.position))
+    }
+
+    #[tool(
+        description = "Drive a loco by hand: speed 0–100 % of its top speed; direction forward or reverse (default: as it is). The loco by name, collection id or address (\"MM 21\", \"DCC 212\")."
+    )]
+    async fn drive(&self, Parameters(p): Parameters<DriveParams>) -> Result<String, String> {
+        self.operate(|op| op.drive(&p.loco, p.speed_percent, p.direction))
+    }
+
+    #[tool(
+        description = "Switch a loco function on or off, by number (\"F0\", \"3\") or by role from the collection (headlights, horn, telex_front…)."
+    )]
+    async fn set_function(&self, Parameters(p): Parameters<FunctionParams>) -> Result<String, String> {
+        self.operate(|op| op.set_function(&p.loco, &p.function, p.on))
     }
 
     // --- Shapes ---

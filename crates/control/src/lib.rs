@@ -16,11 +16,17 @@
 mod config;
 mod controller;
 mod handle;
+mod locos;
+mod operation;
 mod snapshot;
 
 pub use config::{ControlConfig, SwitchConfig};
 pub use controller::{Controller, Refusal, Request};
 pub use handle::ControllerHandle;
+pub use locos::{Loco, LocoFunction, locos_from_collection, parse_address};
+pub use operation::{
+    FunctionView, LocoView, Notify, Operation, OperationView, SharedOperation, StationChoice,
+};
 pub use railcraft_fileformat::OperatingState;
 pub use railcraft_protocols::{Direction, LocoAddress, LocoProtocol, MAX_SPEED};
 pub use snapshot::{FeedbackState, LocoState, LogEntry, LogKind, Power, Snapshot, SwitchState};

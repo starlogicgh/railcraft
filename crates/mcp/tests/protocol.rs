@@ -67,6 +67,14 @@ async fn agent_builds_a_siding() {
         "set_pieces_block",
         "set_track_support",
         "set_switch_control",
+        "start_operating",
+        "stop_operating",
+        "get_operation",
+        "set_power",
+        "emergency_stop",
+        "set_switch",
+        "drive",
+        "set_function",
         "add_shape",
         "update_shape",
         "delete_shapes",
@@ -154,6 +162,110 @@ async fn agent_builds_a_siding() {
     .await;
     assert!(text(&bad).contains("doesn't switch"), "{}", text(&bad));
 
+    client.cancel().await.ok();
+}
+
+/// Poll get_operation until `ok` holds.
+async fn wait_for(client: &Client, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..200 {
+        let r = call(client, "get_operation", json!({})).await;
+        let v = structured(&r).clone();
+        if ok(&v) {
+            return v;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_operates_the_layout() {
+    let client = connect(Document::new().shared()).await;
+    let t = call(
+        &client,
+        "add_piece",
+        json!({"system": "marklin-c", "article": "24611"}),
+    )
+    .await;
+    let t_id = structured(&t)["id"].as_u64().unwrap();
+    call(
+        &client,
+        "set_switch_control",
+        json!({"piece": t_id, "addresses": [1]}),
+    )
+    .await;
+
+    // Nothing runs before operating starts.
+    let r = call(&client, "drive", json!({"loco": "MM 21", "speed_percent": 40})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("start operating"), "{}", text(&r));
+
+    let r = call(&client, "start_operating", json!({"station": "simulator"})).await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    let op = wait_for(&client, "connection", |v| v["connected_to"] == json!("Simulator")).await;
+    assert_eq!(op["switches"][0]["piece"], json!(t_id));
+    assert_eq!(op["switches"][0]["has_decoder"], json!(true));
+
+    // Power is not on yet: refused, with the reason.
+    let r = call(&client, "drive", json!({"loco": "MM 21", "speed_percent": 40})).await;
+    assert!(text(&r).contains("power is off"), "{}", text(&r));
+
+    call(&client, "set_power", json!({"on": true})).await;
+    wait_for(&client, "power", |v| v["power"] == json!("on")).await;
+    let r = call(
+        &client,
+        "drive",
+        json!({"loco": "MM 21", "speed_percent": 40, "direction": "forward"}),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    call(
+        &client,
+        "set_function",
+        json!({"loco": "MM 21", "function": "F0", "on": true}),
+    )
+    .await;
+    let op = structured(&call(&client, "get_operation", json!({})).await).clone();
+    let loco = &op["locos"][0];
+    assert_eq!(loco["name"], json!("MM 21"));
+    assert_eq!(loco["speed_percent"], json!(40.0));
+    assert_eq!(loco["functions"][0]["number"], json!(0));
+    assert_eq!(loco["functions"][0]["on"], json!(true));
+
+    let r = call(
+        &client,
+        "set_switch",
+        json!({"piece": t_id, "position": "diverging"}),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    let op = wait_for(&client, "turnout", |v| {
+        v["switches"][0]["position"] == json!("diverging")
+    })
+    .await;
+    let seq = op["log"].as_array().unwrap().last().unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    let bad = call(&client, "set_switch", json!({"piece": t_id, "position": "left"})).await;
+    assert!(text(&bad).contains("straight, diverging"), "{}", text(&bad));
+
+    // Emergency stop: power off, the loco stands.
+    call(&client, "emergency_stop", json!({})).await;
+    let op = wait_for(&client, "stop", |v| v["power"] == json!("off")).await;
+    assert_eq!(op["locos"][0]["speed_percent"], json!(0.0));
+    let newer = structured(&call(&client, "get_operation", json!({"log_since": seq})).await).clone();
+    assert!(
+        newer["log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["seq"].as_u64().unwrap() > seq)
+    );
+    assert!(newer["log"].to_string().contains("Emergency stop"));
+
+    call(&client, "stop_operating", json!({})).await;
+    let op = structured(&call(&client, "get_operation", json!({})).await).clone();
+    assert_eq!(op["operating"], json!(false));
     client.cancel().await.ok();
 }
 

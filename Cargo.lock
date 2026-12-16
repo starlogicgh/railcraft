@@ -3367,9 +3367,11 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "railcraft-catalog",
+ "railcraft-control",
  "railcraft-core",
  "railcraft-document",
  "railcraft-mcp",
+ "railcraft-roster",
  "railcraft-ui",
  "rfd",
  "serde_json",
@@ -3393,6 +3395,7 @@ dependencies = [
  "railcraft-core",
  "railcraft-fileformat",
  "railcraft-protocols",
+ "railcraft-roster",
  "schemars",
  "serde",
  "serde_json",
@@ -3438,6 +3441,7 @@ name = "railcraft-mcp"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "railcraft-control",
  "railcraft-document",
  "railcraft-roster",
  "rmcp",

@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 railcraft-core = { path = "crates/core" }
 railcraft-catalog = { path = "crates/catalog" }
+railcraft-control = { path = "crates/control" }
 railcraft-protocols = { path = "crates/protocols" }
 railcraft-fileformat = { path = "crates/fileformat" }
 railcraft-document = { path = "crates/document" }

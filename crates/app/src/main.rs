@@ -1,4 +1,5 @@
 mod canvas;
+mod operate;
 mod panels;
 mod selection;
 mod view3d;
@@ -8,6 +9,7 @@ pub use railcraft_ui::{icons, theme};
 use canvas::{CanvasEvent, CanvasState, ColorMode, Tool};
 use eframe::egui::{self, Margin, RichText};
 use icons::Icon;
+use railcraft_control::{Operation, SharedOperation, StationChoice};
 use railcraft_core::{LayerId, glam::DVec2, snap::free_connectors};
 use railcraft_core::{PieceGeometry, Pose};
 use railcraft_document::{ConnectionPlan, Document, EndRef, ShapeStyle, SharedDocument};
@@ -47,6 +49,13 @@ enum FileAction {
     Save,
     SaveAs,
     ExportModel,
+}
+
+/// Designing the layout, or driving trains on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Design,
+    Operate,
 }
 
 /// What the central area shows.
@@ -169,6 +178,17 @@ struct RailCraftApp {
     /// Size of the canvas last frame, for Fit.
     canvas_size: Option<egui::Vec2>,
     mcp: Arc<Mutex<McpStatus>>,
+    mode: Mode,
+    /// Operating the layout; shared with the MCP server.
+    op: SharedOperation,
+    /// The command station picked in the Operate panel.
+    station: StationChoice,
+    /// Finding a loco to drive in the Operate panel.
+    loco_filter: String,
+    /// The loco in the cab: name, collection id or address.
+    cab: Option<String>,
+    /// Document revision the operation was last told about.
+    op_revision: u64,
     /// Last error or notice, shown in the status bar.
     message: Option<String>,
     pending: Option<FileAction>,
@@ -179,7 +199,13 @@ impl RailCraftApp {
         theme::apply(&cc.egui_ctx);
         let doc = Document::new().shared();
         let mcp = Arc::new(Mutex::new(McpStatus::Starting));
-        start_mcp_server(doc.clone(), cc.egui_ctx.clone(), mcp.clone());
+        let repaint = cc.egui_ctx.clone();
+        let op = Operation::new(
+            railcraft_roster::last_collection(),
+            Arc::new(move || repaint.request_repaint()),
+        )
+        .shared();
+        start_mcp_server(doc.clone(), op.clone(), cc.egui_ctx.clone(), mcp.clone());
         Self {
             doc,
             current_system: 0,
@@ -202,6 +228,12 @@ impl RailCraftApp {
             view3d: view3d::View3d::default(),
             render_state: cc.wgpu_render_state.clone(),
             mcp,
+            mode: Mode::Design,
+            op,
+            station: StationChoice::default(),
+            loco_filter: String::new(),
+            cab: None,
+            op_revision: 0,
             message: None,
             pending: None,
         }
@@ -419,6 +451,13 @@ impl RailCraftApp {
                 self.sel.end = None;
             }
             CanvasEvent::ClearSelection => self.sel.clear(),
+            CanvasEvent::ToggleSwitch(piece) => {
+                let r = self.op.toggle_switch(piece);
+                match r {
+                    Ok(_) => self.message = None,
+                    Err(e) => self.message = Some(e.to_string()),
+                }
+            }
             CanvasEvent::AddShape(geometry) => {
                 let result = doc.add_shape(self.active_drawing, &geometry, &ShapeStyle::default());
                 if let Some(shape) = self.report(result) {
@@ -438,6 +477,16 @@ impl RailCraftApp {
 
     fn keyboard(&mut self, ui: &egui::Ui, doc: &mut Document) {
         if ui.ctx().memory(|m| m.focused().is_some()) {
+            return;
+        }
+        // Space is the emergency stop while operating, in either mode.
+        if self.op.is_running() && ui.input(|i| i.key_pressed(egui::Key::Space)) {
+            self.emergency_stop();
+        }
+        if self.mode == Mode::Operate {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.set_mode(Mode::Design);
+            }
             return;
         }
         let keys = ui.input(|i| {
@@ -689,8 +738,35 @@ impl RailCraftApp {
 
     /// Context options, like PhotoCraft's options bar: what the current tool
     /// and selection allow on the left, view options on the right.
+    fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        if mode == Mode::Operate {
+            self.sel.clear();
+            self.canvas.set_tool(Tool::Select);
+            self.view_mode = ViewMode::Plan;
+        }
+    }
+
     fn options_bar(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
         ui.horizontal_centered(|ui| {
+            let mut mode = self.mode;
+            ui.selectable_value(&mut mode, Mode::Design, RichText::new("Design").strong())
+                .on_hover_text("Draw and edit the layout");
+            ui.selectable_value(&mut mode, Mode::Operate, RichText::new("Operate").strong())
+                .on_hover_text("Drive trains and switch turnouts (Esc: back to Design)");
+            if mode != self.mode {
+                self.set_mode(mode);
+            }
+            ui.separator();
+            if self.mode == Mode::Operate {
+                let hint = if self.op.is_running() {
+                    "Click a turnout to switch it · Space: emergency stop · Esc: back to Design"
+                } else {
+                    "Connect to a command station in the panel on the right"
+                };
+                ui.label(RichText::new(hint).color(theme::text_weak()));
+                return;
+            }
             ui.selectable_value(&mut self.view_mode, ViewMode::Plan, "Plan")
                 .on_hover_text("The track plan (3)");
             ui.selectable_value(&mut self.view_mode, ViewMode::ThreeD, "3D")
@@ -1059,6 +1135,13 @@ impl eframe::App for RailCraftApp {
 
         self.keyboard(ui, &mut doc);
 
+        // Operating follows edits made here (turnout settings).
+        if doc.revision() != self.op_revision {
+            self.op_revision = doc.revision();
+            self.op.reconfigure(doc.layout());
+        }
+        let operating = self.mode == Mode::Operate;
+
         let line = egui::Stroke::new(1.0, theme::line());
         egui::Panel::top("menubar")
             .frame(theme::bar(theme::chrome(), Margin::symmetric(8, 3)).stroke(line))
@@ -1072,18 +1155,26 @@ impl eframe::App for RailCraftApp {
             .exact_size(22.0)
             .frame(theme::bar(theme::chrome(), Margin::symmetric(8, 0)))
             .show(ui, |ui| self.status_bar(ui, &doc));
-        egui::Panel::left("tools")
-            .exact_size(40.0)
-            .resizable(false)
-            .frame(theme::bar(theme::chrome(), Margin::symmetric(0, 6)))
-            .show(ui, |ui| self.tool_strip(ui));
-        egui::Panel::right("rail")
-            .exact_size(38.0)
-            .resizable(false)
-            .frame(theme::bar(theme::chrome(), Margin::symmetric(0, 6)))
-            .show(ui, |ui| self.panel_rail(ui));
+        if operating {
+            egui::Panel::left("operate")
+                .default_size(340.0)
+                .size_range(280.0..=520.0)
+                .frame(theme::bar(theme::panel(), Margin::ZERO))
+                .show(ui, |ui| self.operate_panel(ui, &doc));
+        } else {
+            egui::Panel::left("tools")
+                .exact_size(40.0)
+                .resizable(false)
+                .frame(theme::bar(theme::chrome(), Margin::symmetric(0, 6)))
+                .show(ui, |ui| self.tool_strip(ui));
+            egui::Panel::right("rail")
+                .exact_size(38.0)
+                .resizable(false)
+                .frame(theme::bar(theme::chrome(), Margin::symmetric(0, 6)))
+                .show(ui, |ui| self.panel_rail(ui));
+        }
 
-        if self.dock.library && !self.dock.hidden {
+        if !operating && self.dock.library && !self.dock.hidden {
             egui::Panel::left("library")
                 .default_size(250.0)
                 .size_range(180.0..=420.0)
@@ -1091,7 +1182,7 @@ impl eframe::App for RailCraftApp {
                 .show(ui, |ui| self.library(ui, &mut doc));
         }
         let dock_open = !self.dock.hidden && (self.dock.top.is_some() || self.dock.bottom.is_some());
-        if dock_open {
+        if dock_open && !operating {
             egui::Panel::right("dock")
                 .default_size(290.0)
                 .size_range(220.0..=480.0)
@@ -1115,7 +1206,9 @@ impl eframe::App for RailCraftApp {
                     return Vec::new();
                 }
                 self.canvas_size = Some(ui.available_size());
-                canvas::show(ui, &mut self.canvas, &doc, &self.sel, gauge, &preview)
+                let snapshot = self.op.snapshot();
+                let switches = operating.then(|| snapshot.as_ref().map_or(&[][..], |s| &s.switches[..]));
+                canvas::show(ui, &mut self.canvas, &doc, &self.sel, gauge, &preview, switches)
             })
             .inner;
         for event in events {
@@ -1131,7 +1224,12 @@ impl eframe::App for RailCraftApp {
 
 /// Run the MCP server on a background thread for the life of the app.
 /// `RAILCRAFT_MCP_PORT` picks the port (default 7420); "off" disables it.
-fn start_mcp_server(doc: SharedDocument, ctx: egui::Context, status: Arc<Mutex<McpStatus>>) {
+fn start_mcp_server(
+    doc: SharedDocument,
+    op: SharedOperation,
+    ctx: egui::Context,
+    status: Arc<Mutex<McpStatus>>,
+) {
     let set = {
         let status = status.clone();
         let ctx = ctx.clone();
@@ -1156,7 +1254,8 @@ fn start_mcp_server(doc: SharedDocument, ctx: egui::Context, status: Arc<Mutex<M
                 Err(e) => return set(McpStatus::Failed(e.to_string())),
             };
             let repaint = ctx.clone();
-            let server = RailCraftServer::new(doc, Some(Arc::new(move || repaint.request_repaint())));
+            let server =
+                RailCraftServer::with_operation(doc, op, Some(Arc::new(move || repaint.request_repaint())));
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             let ready = {
                 let set = set.clone();

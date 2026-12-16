@@ -25,8 +25,11 @@ pub struct SwitchState {
     /// Where it stands, as far as RailCraft knows; null when unknown
     /// (never switched from RailCraft, or switching was interrupted).
     pub position: Option<String>,
+    /// `position` as an index into `positions`.
+    pub position_index: Option<usize>,
     /// The position it is switching to right now.
     pub moving_to: Option<String>,
+    pub moving_to_index: Option<usize>,
     /// Who holds it (a train's route); it can't be switched until released.
     pub locked_by: Option<String>,
     /// False when no decoder address is set: it can't be switched.
