@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 railcraft-document.workspace = true
+railcraft-roster.workspace = true
+ureq.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true

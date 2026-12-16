@@ -25,7 +25,10 @@ to the freight yard").
 
 - Units: layout coordinates are millimetres, y up; angles in radians, counter-clockwise.
   Connector headings point outward from their piece.
-- `core`, `control`, `protocols` and `fileformat` must not depend on egui or any UI crate.
+- `core`, `control`, `protocols`, `fileformat` and `roster` must not depend on egui or any UI crate.
+- Two apps share `crates/ui` (theme, icons): the designer (`crates/app`, MCP on port 7420) and
+  RailCraft Trains, the train library (`crates/trains-app`, MCP on 7421, tools in `crates/mcp/src/trains.rs`).
+  The library's operations live in `crates/roster` (one SQLite file per collection).
 - File formats are versioned (`format_version`); never break loading of older files.
 - Track catalogs are built from published dimensions; never copy other programs' libraries.
 - Before finishing: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.

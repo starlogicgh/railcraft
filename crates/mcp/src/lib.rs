@@ -28,6 +28,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use railcraft_document;
+pub use railcraft_roster;
+
+pub mod trains;
+pub use trains::{TRAINS_PORT, TrainsServer};
 
 /// Default port for the server inside the desktop app.
 pub const DEFAULT_PORT: u16 = 7420;
@@ -670,7 +674,10 @@ impl ServerHandler for RailCraftServer {
 // --- Transports ---------------------------------------------------------------------
 
 /// Serve over stdio until the client disconnects (headless use).
-pub async fn serve_stdio(server: RailCraftServer) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn serve_stdio<S>(server: S) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: ServerHandler,
+{
     let running = server.serve(rmcp::transport::stdio()).await?;
     running.waiting().await?;
     Ok(())
@@ -679,11 +686,10 @@ pub async fn serve_stdio(server: RailCraftServer) -> Result<(), Box<dyn std::err
 /// Serve Streamable HTTP at `http://<addr>/mcp` until the process ends.
 /// Binds first and returns the bound address through `ready`, so callers
 /// can report the real port (useful with port 0).
-pub async fn serve_http(
-    server: RailCraftServer,
-    addr: SocketAddr,
-    ready: impl FnOnce(SocketAddr),
-) -> std::io::Result<()> {
+pub async fn serve_http<S>(server: S, addr: SocketAddr, ready: impl FnOnce(SocketAddr)) -> std::io::Result<()>
+where
+    S: ServerHandler + Clone + Send + Sync + 'static,
+{
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         Arc::new(LocalSessionManager::default()),

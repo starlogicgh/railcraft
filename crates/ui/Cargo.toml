@@ -1,0 +1,13 @@
+[package]
+name = "railcraft-ui"
+description = "The shared look of the RailCraft apps: theme and icons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+eframe.workspace = true
+
+[lints]
+workspace = true

@@ -401,3 +401,181 @@ async fn agent_generates_benchwork() {
     assert_eq!(bad.is_error, Some(true));
     client.cancel().await.ok();
 }
+
+// --- The train library -------------------------------------------------------------
+
+async fn connect_trains() -> Client {
+    let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+    let lib = railcraft_mcp::railcraft_roster::Library::new().shared();
+    let server = railcraft_mcp::TrainsServer::new(lib, None);
+    tokio::spawn(async move {
+        let running = server.serve(server_io).await.expect("server starts");
+        running.waiting().await.ok();
+    });
+    ().serve(client_io).await.expect("client connects")
+}
+
+/// A tiny PNG header: enough to be recognised as a picture.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+/// Serve a picture and a web page on 127.0.0.1, like a shop's site.
+async fn picture_server() -> std::net::SocketAddr {
+    let app = axum::Router::new()
+        .route("/loco.png", axum::routing::get(|| async { PNG.to_vec() }))
+        .route("/page", axum::routing::get(|| async { "<html>a page</html>" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+    addr
+}
+
+#[tokio::test]
+async fn agent_adds_a_bought_locomotive_with_pictures() {
+    let client = connect_trains().await;
+    let tools = client.list_all_tools().await.unwrap();
+    let names: Vec<_> = tools.iter().map(|t| t.name.as_ref()).collect();
+    for expected in [
+        "get_collection",
+        "create_collection",
+        "open_collection",
+        "update_collection",
+        "list_choices",
+        "list_items",
+        "get_item",
+        "add_item",
+        "update_item",
+        "delete_items",
+        "duplicate_item",
+        "add_decoder",
+        "update_decoder",
+        "delete_decoder",
+        "update_driving",
+        "set_speed_profile",
+        "add_maintenance",
+        "delete_maintenance",
+        "list_sets",
+        "get_set",
+        "add_set",
+        "update_set",
+        "delete_sets",
+        "add_photo",
+        "update_photo",
+        "delete_photo",
+    ] {
+        assert!(names.contains(&expected), "missing tool {expected}: {names:?}");
+    }
+
+    // Nothing open yet: the error says what to do.
+    let none = call(&client, "get_collection", json!({})).await;
+    assert_eq!(none.is_error, Some(true));
+    assert!(format!("{:?}", none.content).contains("create_collection"));
+
+    let dir = std::env::temp_dir().join(format!("railcraft-trains-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let info = call(
+        &client,
+        "create_collection",
+        json!({"path": dir.join("h0").display().to_string(), "name": "H0"}),
+    )
+    .await;
+    assert!(structured(&info)["path"].as_str().unwrap().ends_with("h0.sqlite"));
+
+    // "I just bought this one; the DCC address is 212."
+    let loco = call(
+        &client,
+        "add_item",
+        json!({
+            "name": "BR 218 434-1", "kind": "locomotive", "category": "diesel",
+            "manufacturer": "Märklin", "article_number": "39xxx", "operator": "DB",
+            "class": "BR 218", "road_number": "218 434-1", "epochs": ["IV", "V"],
+            "scale": "H0", "current": "ac_3rail", "length_mm": 188, "prototype_max_speed_kmh": 140,
+            "decoder": {
+                "dcc_address": 212, "protocols": ["dcc", "mm2", "mfx"],
+                "functions": [
+                    {"number": 0, "label": "Lights", "role": "headlights"},
+                    {"number": 2, "label": "Horn", "role": "horn", "behaviour": "momentary"}
+                ]
+            }
+        }),
+    )
+    .await;
+    let loco = structured(&loco).clone();
+    let id = loco["id"].as_str().unwrap().to_owned();
+    assert_eq!(loco["epochs"], json!(["IV", "V"]));
+    assert_eq!(loco["decoders"][0]["dcc_address"], json!(212));
+    assert_eq!(loco["decoders"][0]["functions"][1]["role"], json!("horn"));
+
+    // Pictures from the web, from base64; a web page is refused.
+    let web = picture_server().await;
+    let photo = call(
+        &client,
+        "add_photo",
+        json!({"item": "BR 218 434-1", "url": format!("http://{web}/loco.png"), "caption": "Side view"}),
+    )
+    .await;
+    let photo = structured(&photo);
+    assert_eq!(photo["mime"], json!("image/png"));
+    assert!(photo["source"].as_str().unwrap().ends_with("/loco.png"));
+    let page = call(
+        &client,
+        "add_photo",
+        json!({"item": id, "url": format!("http://{web}/page")}),
+    )
+    .await;
+    assert_eq!(page.is_error, Some(true));
+    assert!(format!("{:?}", page.content).contains("not a picture"));
+    let b64 = call(
+        &client,
+        "add_photo",
+        json!({"item": id, "data_base64": "iVBORw0KGgoAAAANSUhEUg=="}),
+    )
+    .await;
+    assert_ne!(b64.is_error, Some(true), "{b64:?}");
+
+    // Coaches, a set, and what it is all worth.
+    for (name, price) in [("Coach 1", 60), ("Coach 2", 60)] {
+        call(
+            &client,
+            "add_item",
+            json!({"name": name, "kind": "car", "length_mm": 282, "price": price, "currency": "EUR"}),
+        )
+        .await;
+    }
+    let set = call(
+        &client,
+        "add_set",
+        json!({"name": "Holiday express", "members": [
+            {"item": "BR 218 434-1"}, {"item": "Coach 1"}, {"item": "Coach 2", "reversed": true}
+        ]}),
+    )
+    .await;
+    let set = structured(&set);
+    assert_eq!(set["length_mm"], json!(752.0));
+    assert_eq!(set["powered"], json!(1));
+    assert_eq!(set["members"][2]["reversed"], json!(true));
+
+    let found = call(&client, "list_items", json!({"address": 212})).await;
+    assert_eq!(structured(&found)["items"].as_array().unwrap().len(), 1);
+    let info = call(&client, "get_collection", json!({})).await;
+    let info = structured(&info);
+    assert_eq!(info["items"], json!(3));
+    assert_eq!(info["value"][0]["paid"], json!(120.0));
+
+    let taken = call(&client, "add_item", json!({"name": "coach 1", "kind": "car"})).await;
+    assert_eq!(taken.is_error, Some(true));
+    assert!(format!("{:?}", taken.content).contains("already used"));
+
+    // Changes keep the id.
+    let renamed = call(
+        &client,
+        "update_item",
+        json!({"item": id, "changes": {"name": "218 434", "clear": ["category"]}}),
+    )
+    .await;
+    let renamed = structured(&renamed);
+    assert_eq!(renamed["id"], json!(id));
+    assert!(renamed.get("category").is_none());
+    client.cancel().await.ok();
+    std::fs::remove_dir_all(&dir).ok();
+}

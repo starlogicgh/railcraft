@@ -20,14 +20,18 @@ Model railroad design and train control in one application, for macOS, Linux and
 | `crates/control` | Blocks, routes, interlocking, automation |
 | `crates/protocols` | Command station drivers (Z21, DCC-EX, LocoNet, …) and a simulator |
 | `crates/render3d` | 3D view |
-| `crates/app` | The desktop application (egui/eframe) |
+| `crates/app` | The designer (egui/eframe) |
+| `crates/roster` | The train library: collections (one SQLite file each), items, decoders, sets, pictures |
+| `crates/trains-app` | RailCraft Trains, the train library app |
+| `crates/ui` | Theme and icons shared by the apps |
 
 ## Building
 
 Install Rust with [rustup](https://rustup.rs), then:
 
 ```bash
-cargo run -p railcraft
+cargo run -p railcraft            # the designer
+cargo run -p railcraft-trains     # the train library
 cargo test --workspace
 ```
 
@@ -62,3 +66,23 @@ Tools:
 - Blocks: `create_block`, `update_block`, `delete_block`, `set_pieces_block`
 - Drawing (benchwork, scenery, labels): `add_shape`, `update_shape`, `delete_shapes`
 - Files: `new_layout`, `save_layout`, `open_layout`
+
+### The train library
+
+RailCraft Trains runs its own MCP server at `http://127.0.0.1:7421/mcp`
+(`RAILCRAFT_TRAINS_MCP_PORT` to change it or `off`). Ask an agent things like
+"I just bought Märklin 39218, look up its details and pictures and add it; the DCC address is 212".
+
+```bash
+claude mcp add --transport http railcraft-trains http://127.0.0.1:7421/mcp
+```
+
+- Collection: `get_collection` (counts and total value), `create_collection`, `open_collection`, `update_collection`, `list_choices`
+- Items: `list_items`, `get_item`, `add_item` (with its decoder), `update_item`, `delete_items`, `duplicate_item`
+- Digital: `add_decoder`, `update_decoder` (addresses, protocols, functions with roles, CVs), `delete_decoder`
+- Driving: `update_driving`, `set_speed_profile`; history: `add_maintenance`, `delete_maintenance`
+- Sets: `list_sets`, `get_set`, `add_set`, `update_set`, `delete_sets`
+- Pictures: `add_photo` (from a web address, a file or base64), `update_photo`, `delete_photo`
+
+A collection is a plain SQLite file (`.sqlite`) that any SQLite tool can read; see
+[docs/train-library.md](docs/train-library.md).

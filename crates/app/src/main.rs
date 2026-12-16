@@ -1,9 +1,9 @@
 mod canvas;
-mod icons;
 mod panels;
 mod selection;
-mod theme;
 mod view3d;
+
+pub use railcraft_ui::{icons, theme};
 
 use canvas::{CanvasEvent, CanvasState, ColorMode, Tool};
 use eframe::egui::{self, Margin, RichText};

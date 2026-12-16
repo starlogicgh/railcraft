@@ -1,0 +1,20 @@
+[package]
+name = "railcraft-trains"
+description = "RailCraft Trains: the train library (locomotives, cars, sets, buildings, accessories)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+railcraft-roster.workspace = true
+railcraft-mcp.workspace = true
+railcraft-ui.workspace = true
+eframe.workspace = true
+egui_extras.workspace = true
+image.workspace = true
+rfd.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

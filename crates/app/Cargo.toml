@@ -11,6 +11,7 @@ railcraft-core.workspace = true
 railcraft-catalog.workspace = true
 railcraft-document.workspace = true
 railcraft-mcp.workspace = true
+railcraft-ui.workspace = true
 eframe.workspace = true
 rfd.workspace = true
 tokio.workspace = true
