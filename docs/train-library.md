@@ -83,6 +83,8 @@ The inventory apps describe the *object*; the controllers describe how to
 - The file says what it is: `PRAGMA application_id` marks it as a RailCraft
   collection; `PRAGMA user_version` is the format version. Older versions
   are upgraded in place, never broken (the same rule as layout files).
+  Version 2 added the `signal` and `decoder` kinds and accessory decoders
+  (purpose `accessory`, Motorola addresses up to 320).
 - **WAL mode**, so the train library, the designer and the controller can
   have the same collection open at once; changes from one show up in the
   others (they watch `PRAGMA data_version`).
@@ -101,10 +103,11 @@ The inventory apps describe the *object*; the controllers describe how to
 ### collection (one row)
 `id`, `name`, `description`, `default_scale`, `created_at`, `updated_at`.
 
-### item (locomotives, powered units, cars, buildings, accessories)
+### item (locomotives, powered units, cars, buildings, signals, accessories, decoders)
 - **Identity**: `id`, `name` (unique), `kind` (`locomotive`,
   `powered_unit` for a motor car of a multiple unit/railcar, `car`,
-  `building`, `accessory`, `other`),
+  `building`, `signal`, `accessory`, `decoder` for a loose decoder such as a
+  spare or a switch decoder, `other`),
   `type` (steam, diesel, electric, …; for cars passenger, freight, baggage,
   service, …), `status` (`owned`, `wishlist`, `sold`, `in_repair`, `lent`).
 - **Prototype**: `operator` (railway company, e.g. DB, NS, SNCF),
@@ -123,8 +126,8 @@ The inventory apps describe the *object*; the controllers describe how to
   `notes`.
 - `created_at`, `updated_at`; tags in a small `item_tag` table.
 
-### decoder (zero or more per vehicle)
-`id`, `item_id`, `purpose` (`drive`, `function`, `sound`),
+### decoder (zero or more per item)
+`id`, `item_id`, `purpose` (`drive`, `function`, `sound`, `accessory`),
 `manufacturer`, `model`, `firmware`, `interface` (NEM 652, 21MTC, PluX22,
 Next18, hard-wired), `protocols` (set of `dcc`, `mm1`, `mm2`, `mfx`,
 `mfx_plus`, `sx1`, `sx2`, `analog_dc`, `analog_ac`), `dcc_address`,

@@ -186,16 +186,16 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, selected: bool, size: f32, tooltip:
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if selected {
-            painter.rect_filled(rect, 4.0, theme::ACTIVE_BG);
+            painter.rect_filled(rect, 4.0, theme::active_bg());
         } else if response.hovered() {
-            painter.rect_filled(rect, 4.0, theme::HOVER_BG);
+            painter.rect_filled(rect, 4.0, theme::hover_bg());
         }
         let color = if selected {
-            theme::ACCENT
+            theme::accent()
         } else if response.hovered() {
-            Color32::WHITE
+            crate::theme::strong()
         } else {
-            theme::TEXT
+            theme::text()
         };
         let inner = Rect::from_center_size(rect.center(), Vec2::splat((size * 0.58).round()));
         paint(painter, inner, icon, color);
@@ -208,7 +208,7 @@ pub fn small(ui: &mut egui::Ui, icon: Icon, color: Color32, tooltip: &str) -> Re
     let (rect, response) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
     let response = response.on_hover_text(tooltip);
     if response.hovered() {
-        ui.painter().rect_filled(rect, 3.0, theme::HOVER_BG);
+        ui.painter().rect_filled(rect, 3.0, theme::hover_bg());
     }
     let inner = Rect::from_center_size(rect.center(), vec2(13.0, 13.0));
     paint(ui.painter(), inner, icon, color);
@@ -227,14 +227,14 @@ pub fn labeled(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool, toolti
     let (rect, response) = ui.allocate_exact_size(size, sense);
     let response = response.on_hover_text(tooltip);
     let color = if !enabled {
-        theme::TEXT_WEAK.gamma_multiply(0.6)
+        theme::text_weak().gamma_multiply(0.6)
     } else if response.hovered() {
-        Color32::WHITE
+        crate::theme::strong()
     } else {
-        theme::TEXT
+        theme::text()
     };
     if enabled && response.hovered() {
-        ui.painter().rect_filled(rect, 4.0, theme::HOVER_BG);
+        ui.painter().rect_filled(rect, 4.0, theme::hover_bg());
     }
     let icon_rect = Rect::from_min_size(pos2(rect.left() + 7.0, rect.center().y - 7.0), vec2(14.0, 14.0));
     paint(ui.painter(), icon_rect, icon, color);

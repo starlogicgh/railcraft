@@ -14,9 +14,6 @@ use wgpu::util::DeviceExt;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
-/// Background, sRGB.
-pub const BACKGROUND: [u8; 3] = [27, 29, 32];
-
 const SHADER: &str = r#"
 struct Uniforms {
     view_proj: mat4x4<f32>,
@@ -424,7 +421,7 @@ impl Renderer {
         let target = self.target.as_ref().expect("made above");
         let mut encoder = device.create_command_encoder(&Default::default());
         {
-            let [r, g, b] = BACKGROUND.map(|c| linear(c) as f64);
+            let [r, g, b] = crate::theme::palette().background_3d.map(|c| linear(c) as f64);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("railcraft 3d"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -631,7 +628,7 @@ impl View3d {
             egui::Align2::LEFT_BOTTOM,
             hint,
             egui::FontId::proportional(11.0),
-            crate::theme::TEXT_WEAK,
+            crate::theme::text_weak(),
         );
     }
 }
@@ -722,7 +719,10 @@ mod tests {
         }
         r.render(device, queue, [800, 500], &camera);
         let (w, h, pixels) = r.read_image(device, queue);
-        let background = pixels.chunks(4).filter(|p| p[..3] == BACKGROUND[..]).count();
+        let background = pixels
+            .chunks(4)
+            .filter(|p| p[..3] == crate::theme::palette().background_3d[..])
+            .count();
         let total = (w * h) as usize;
         assert!(background < total * 9 / 10, "the model covers part of the image");
 

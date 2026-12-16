@@ -368,3 +368,95 @@ fn json_is_plain() {
     .unwrap();
     assert_eq!(back.fields.length_mm, Some(280.0));
 }
+
+/// A collection made by the first version: signals and decoders weren't
+/// kinds yet, and Motorola addresses stopped at 255.
+fn version_1_file(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(include_str!("schema_v1.sql")).unwrap();
+    conn.pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+    conn.pragma_update(None, "user_version", 1).unwrap();
+    conn.execute_batch(
+        "INSERT INTO collection (id, name) VALUES ('c', 'Old');
+         INSERT INTO item (id, name, kind, length_mm) VALUES ('i1', 'V 200', 'locomotive', 210),
+                                                          ('i2', 'Coach', 'car', 240);
+         INSERT INTO item_epoch (item_id, epoch) VALUES ('i1', 'III');
+         INSERT INTO decoder (id, item_id, purpose, mm_address, protocols) VALUES ('d1', 'i1', 'drive', 21, 'mm2');
+         INSERT INTO function (decoder_id, number, label, role) VALUES ('d1', 0, 'Lights', 'headlights');
+         INSERT INTO train_set (id, name) VALUES ('s1', 'Local');
+         INSERT INTO set_member (set_id, position, item_id) VALUES ('s1', 0, 'i1'), ('s1', 1, 'i2');",
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_version_1_collection_is_upgraded_on_open() {
+    let t = Temp::new("upgrade");
+    version_1_file(&t.0);
+    let mut c = Collection::open(&t.0).unwrap();
+    let version: i32 = c
+        .conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, FORMAT_VERSION);
+
+    // Everything is still there, links included.
+    let loco = c.item("i1").unwrap();
+    assert_eq!(loco.epochs, ["III"]);
+    assert_eq!(loco.decoders[0].fields.mm_address, Some(21));
+    assert_eq!(loco.decoders[0].functions[0].role, FunctionRole::Headlights);
+    assert_eq!(c.set("s1").unwrap().length_mm, 450.0);
+    let overview: i64 = c
+        .conn
+        .query_row("SELECT count(*) FROM item_overview", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(overview, 2);
+
+    // The new kinds and accessory addresses work.
+    let signal = ItemInput {
+        name: Some("Home signal".into()),
+        kind: Some(ItemKind::Signal),
+        ..Default::default()
+    };
+    let accessory = DecoderInput {
+        fields: DecoderFields {
+            mm_address: Some(300),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let s = c.add_item(&signal, Some(&accessory)).unwrap();
+    assert_eq!(s.decoders[0].fields.purpose, Some(DecoderPurpose::Accessory));
+    let spare = ItemInput {
+        name: Some("Spare LokPilot".into()),
+        kind: Some(ItemKind::Decoder),
+        ..Default::default()
+    };
+    c.add_item(&spare, None).unwrap();
+
+    // A locomotive still stops at 255 for Motorola.
+    let too_high = DecoderInput {
+        fields: DecoderFields {
+            mm_address: Some(300),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let err = c.add_decoder("i1", &too_high).unwrap_err().to_string();
+    assert!(err.contains("accessory"), "{err}");
+
+    // Deleting still removes what belongs to an item.
+    c.delete_items(&["i1".to_owned()]).unwrap();
+    let decoders: i64 = c
+        .conn
+        .query_row("SELECT count(*) FROM decoder WHERE item_id = 'i1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(decoders, 0);
+    drop(c);
+
+    // Opening again doesn't upgrade twice.
+    Collection::open(&t.0).unwrap();
+}

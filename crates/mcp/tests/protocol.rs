@@ -576,6 +576,27 @@ async fn agent_adds_a_bought_locomotive_with_pictures() {
     let renamed = structured(&renamed);
     assert_eq!(renamed["id"], json!(id));
     assert!(renamed.get("category").is_none());
+
+    // Signals and loose decoders are kinds of their own.
+    let signal = call(
+        &client,
+        "add_item",
+        json!({"name": "Home signal 7039", "kind": "signal", "category": "light signal",
+               "manufacturer": "Märklin", "decoder": {"mm_address": 300}}),
+    )
+    .await;
+    assert_ne!(signal.is_error, Some(true), "{signal:?}");
+    assert_eq!(structured(&signal)["decoders"][0]["purpose"], json!("accessory"));
+    let spare = call(
+        &client,
+        "add_item",
+        json!({"name": "Spare LokPilot", "kind": "decoder"}),
+    )
+    .await;
+    assert_ne!(spare.is_error, Some(true), "{spare:?}");
+    let choices = call(&client, "list_choices", json!({})).await;
+    let kinds = structured(&choices)["item_kinds"].to_string();
+    assert!(kinds.contains("signal") && kinds.contains("decoder"), "{kinds}");
     client.cancel().await.ok();
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -257,6 +257,9 @@ impl TrainsApp {
                     }
                 });
             });
+            ui.menu_button("View", |ui| {
+                ui.menu_button("Theme", theme::menu);
+            });
         });
     }
 
@@ -269,7 +272,9 @@ impl TrainsApp {
                 (Shelf::Kind(ItemKind::Car), "Cars"),
                 (Shelf::Sets, "Sets"),
                 (Shelf::Kind(ItemKind::Building), "Buildings"),
+                (Shelf::Kind(ItemKind::Signal), "Signals"),
                 (Shelf::Kind(ItemKind::Accessory), "Accessories"),
+                (Shelf::Kind(ItemKind::Decoder), "Decoders"),
                 (Shelf::Kind(ItemKind::Other), "Other"),
             ];
             let counts = lib.collection().and_then(|c| c.info()).ok();
@@ -315,7 +320,7 @@ impl TrainsApp {
 
     fn status_bar(&self, ui: &mut egui::Ui, lib: &Library) {
         ui.horizontal_centered(|ui| {
-            let small = |s: String| RichText::new(s).color(theme::TEXT_WEAK).size(11.5);
+            let small = |s: String| RichText::new(s).color(theme::text_weak()).size(11.5);
             match lib.collection().and_then(|c| c.info()) {
                 Ok(info) => {
                     ui.label(small(info.name.clone())).on_hover_text(&info.path);
@@ -345,15 +350,15 @@ impl TrainsApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let status = self.mcp.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let (dot, text, tip) = match status {
-                    McpStatus::Starting => (theme::TEXT_WEAK, "MCP starting".to_owned(), String::new()),
+                    McpStatus::Starting => (theme::text_weak(), "MCP starting".to_owned(), String::new()),
                     McpStatus::Running(a) => (
-                        theme::OK,
+                        theme::ok(),
                         format!("MCP :{}", a.port()),
                         format!("Agents connect to http://{a}/mcp"),
                     ),
-                    McpStatus::Failed(e) => (theme::ERROR, "MCP off".to_owned(), e),
+                    McpStatus::Failed(e) => (theme::error(), "MCP off".to_owned(), e),
                     McpStatus::Disabled => (
-                        theme::TEXT_WEAK,
+                        theme::text_weak(),
                         "MCP off".to_owned(),
                         "RAILCRAFT_TRAINS_MCP_PORT=off".into(),
                     ),
@@ -367,7 +372,7 @@ impl TrainsApp {
                     ui.separator();
                     ui.label(
                         RichText::new(m)
-                            .color(if *error { theme::ERROR } else { theme::TEXT })
+                            .color(if *error { theme::error() } else { theme::text() })
                             .size(11.5),
                     );
                 }
@@ -464,7 +469,7 @@ impl TrainsApp {
                         }
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(&s.name).color(theme::TEXT));
+                        ui.label(RichText::new(&s.name).color(theme::text()));
                     });
                     row.col(|ui| {
                         let kind = s.category.clone().unwrap_or_else(|| s.kind.label().to_owned());
@@ -654,7 +659,7 @@ impl TrainsApp {
                 }));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button(RichText::new("Delete").color(theme::ERROR)).clicked() {
+                    if ui.button(RichText::new("Delete").color(theme::error())).clicked() {
                         decided = Some(true);
                     }
                     if ui.button("Cancel").clicked() {
@@ -771,6 +776,7 @@ impl TrainsApp {
 impl eframe::App for TrainsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        theme::sync(&ctx);
         let shared = self.lib.clone();
         let mut lib = shared.lock().unwrap_or_else(|e| e.into_inner());
         // Changes by other programs (the designer, a second window).
@@ -796,32 +802,32 @@ impl eframe::App for TrainsApp {
             }
         }
 
-        let line = egui::Stroke::new(1.0, theme::LINE);
+        let line = egui::Stroke::new(1.0, theme::line());
         egui::Panel::top("menubar")
-            .frame(theme::bar(theme::CHROME, Margin::symmetric(8, 3)).stroke(line))
+            .frame(theme::bar(theme::chrome(), Margin::symmetric(8, 3)).stroke(line))
             .show_separator_line(false)
             .show(ui, |ui| self.menu_bar(ui, &mut lib));
         if lib.is_open() {
             egui::Panel::top("options")
                 .exact_size(32.0)
-                .frame(theme::bar(theme::PANEL, Margin::symmetric(8, 0)))
+                .frame(theme::bar(theme::panel(), Margin::symmetric(8, 0)))
                 .show(ui, |ui| self.options_bar(ui, &lib));
         }
         egui::Panel::bottom("status")
             .exact_size(22.0)
-            .frame(theme::bar(theme::CHROME, Margin::symmetric(8, 0)))
+            .frame(theme::bar(theme::chrome(), Margin::symmetric(8, 0)))
             .show(ui, |ui| self.status_bar(ui, &lib));
         if lib.is_open() && self.selected.is_some() {
             egui::Panel::right("editor")
                 .default_size(470.0)
                 .size_range(380.0..=760.0)
-                .frame(theme::bar(theme::PANEL, Margin::same(10)))
+                .frame(theme::bar(theme::panel(), Margin::same(10)))
                 .show(ui, |ui| self.editor(ui, &mut lib));
         }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::CANVAS)
+                    .fill(theme::canvas())
                     .inner_margin(Margin::same(6)),
             )
             .show(ui, |ui| {

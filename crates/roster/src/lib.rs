@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 pub const APPLICATION_ID: i32 = 0x5243_5452;
 /// The collection format this version writes (`PRAGMA user_version`).
 /// Older versions are upgraded when opened; never break loading them.
-pub const FORMAT_VERSION: i32 = 1;
+pub const FORMAT_VERSION: i32 = 2;
 /// File extension of collections.
 pub const EXTENSION: &str = "sqlite";
 /// Largest photo accepted, bytes.
@@ -135,8 +135,11 @@ impl Collection {
                 supported: FORMAT_VERSION,
             });
         }
-        // Upgrades from older formats go here, one step per version.
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        let mut conn = conn;
+        if version < 2 {
+            upgrade_to_2(&mut conn)?;
+        }
         Self::ready(conn, path)
     }
 
@@ -309,11 +312,6 @@ impl Collection {
         check_item(&mut fields)?;
         let epochs = clean_list(input.epochs.as_deref().unwrap_or(&[]), "epoch")?;
         let tags = clean_list(input.tags.as_deref().unwrap_or(&[]), "tag")?;
-        if decoder.is_some() && !matches!(kind, ItemKind::Locomotive | ItemKind::PoweredUnit | ItemKind::Car)
-        {
-            // Buildings and accessories can have decoders too (e.g. a lit
-            // building); allow any kind.
-        }
         let id = new_id();
         self.write(|tx| {
             ensure_name_free(tx, "item", &name, None)?;
@@ -1481,7 +1479,17 @@ fn renumber_members(tx: &Transaction<'_>, set: &str) -> Result<()> {
 fn insert_decoder(tx: &Transaction<'_>, item: &str, input: &DecoderInput) -> Result<String> {
     let mut fields = input.fields.clone();
     if fields.purpose.is_none() {
-        fields.purpose = Some(DecoderPurpose::Drive);
+        // What a decoder in this kind of item usually does; a loose decoder
+        // could be anything.
+        let kind: ItemKind = tx.query_row("SELECT kind FROM item WHERE id = ?1", [item], |r| r.get(0))?;
+        fields.purpose = match kind {
+            ItemKind::Locomotive | ItemKind::PoweredUnit => Some(DecoderPurpose::Drive),
+            ItemKind::Signal => Some(DecoderPurpose::Accessory),
+            ItemKind::Decoder => None,
+            ItemKind::Car | ItemKind::Building | ItemKind::Accessory | ItemKind::Other => {
+                Some(DecoderPurpose::Function)
+            }
+        };
     }
     check_decoder(&mut fields)?;
     let functions = check_functions(input.functions.as_deref().unwrap_or(&[]))?;
@@ -1741,12 +1749,18 @@ fn check_decoder(f: &mut DecoderFields) -> Result<()> {
     } else {
         f.dcc_long_address = None;
     }
-    if let Some(a) = f.mm_address
-        && !(1..=255).contains(&a)
-    {
-        return Err(RosterError::Invalid(format!(
-            "Motorola addresses are 1–255, not {a}"
-        )));
+    if let Some(a) = f.mm_address {
+        let accessory = f.purpose == Some(DecoderPurpose::Accessory);
+        let top = if accessory { 320 } else { 255 };
+        if !(1..=top).contains(&a) {
+            return Err(RosterError::Invalid(if accessory {
+                format!("Motorola accessory addresses are 1–320, not {a}")
+            } else {
+                format!(
+                    "Motorola addresses are 1–255, not {a} (accessory decoders go to 320: set purpose to accessory)"
+                )
+            }));
+        }
     }
     if let Some(a) = f.sx_address
         && !(0..=111).contains(&a)
@@ -1827,3 +1841,93 @@ fn check_cvs(cvs: &[CvValue]) -> Result<Vec<CvValue>> {
 
 #[cfg(test)]
 mod tests;
+
+// --- Upgrades of older files ----------------------------------------------------------
+
+/// Version 2: signals and decoders as kinds, accessory decoders (Motorola
+/// addresses up to 320). SQLite can't change a CHECK in place, so the two
+/// tables are rebuilt with the new rules (the way the SQLite docs describe).
+fn upgrade_to_2(conn: &mut Connection) -> Result<()> {
+    rebuild_table(
+        conn,
+        2,
+        &[
+            (
+                "item",
+                &[(
+                    "kind IN ('locomotive', 'powered_unit', 'car', 'building', 'accessory', 'other')",
+                    "kind IN ('locomotive', 'powered_unit', 'car', 'building', 'signal', 'accessory', 'decoder', 'other')",
+                )],
+            ),
+            (
+                "decoder",
+                &[
+                    (
+                        "purpose IN ('drive', 'function', 'sound')",
+                        "purpose IN ('drive', 'function', 'sound', 'accessory')",
+                    ),
+                    ("mm_address BETWEEN 1 AND 255", "mm_address BETWEEN 1 AND 320"),
+                ],
+            ),
+        ],
+    )
+}
+
+/// Rebuild tables with changed constraints and set the format version, all
+/// in one transaction: either the whole upgrade happens or none of it.
+fn rebuild_table(conn: &mut Connection, version: i32, tables: &[(&str, &[(&str, &str)])]) -> Result<()> {
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let tx = conn.transaction()?;
+    // Views name the tables; they are made again afterwards.
+    let views: Vec<(String, String)> = tx
+        .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'view'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (name, _) in &views {
+        tx.execute_batch(&format!("DROP VIEW \"{name}\""))?;
+    }
+    for (table, changes) in tables {
+        let mut sql: String = tx.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+            [table],
+            |r| r.get(0),
+        )?;
+        for (old, new) in *changes {
+            if !sql.contains(old) {
+                return Err(RosterError::Invalid(format!(
+                    "can't upgrade this collection: table {table} is not as expected"
+                )));
+            }
+            sql = sql.replacen(old, new, 1);
+        }
+        let temp = format!("{table}_upgrade");
+        sql = sql.replacen(
+            &format!("CREATE TABLE {table} "),
+            &format!("CREATE TABLE {temp} "),
+            1,
+        );
+        let indexes: Vec<String> = tx
+            .prepare("SELECT sql FROM sqlite_schema WHERE type IN ('index', 'trigger') AND tbl_name = ?1 AND sql IS NOT NULL")?
+            .query_map([table], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.execute_batch(&sql)?;
+        tx.execute_batch(&format!(
+            "INSERT INTO {temp} SELECT * FROM {table}; DROP TABLE {table}; ALTER TABLE {temp} RENAME TO {table};"
+        ))?;
+        for index in indexes {
+            tx.execute_batch(&index)?;
+        }
+    }
+    for (_, sql) in &views {
+        tx.execute_batch(sql)?;
+    }
+    let broken: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+    if broken > 0 {
+        return Err(RosterError::Invalid(
+            "can't upgrade this collection: broken links between tables".into(),
+        ));
+    }
+    tx.pragma_update(None, "user_version", version)?;
+    tx.commit()?;
+    Ok(())
+}

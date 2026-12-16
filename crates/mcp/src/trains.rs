@@ -23,8 +23,9 @@ pub const TRAINS_PORT: u16 = 7421;
 
 const INSTRUCTIONS: &str = "\
 RailCraft Trains keeps a model railway collection: locomotives, powered units (motor cars of \
-multiple units and railcars), cars, buildings and accessories (items), and train sets made of \
-rolling stock. One collection is one SQLite file (.sqlite); get_collection says which is open, \
+multiple units and railcars), cars, buildings, signals, accessories and loose decoders (items), \
+and train sets made of rolling stock. Signals and switch decoders get a decoder with purpose \
+accessory (Motorola accessory addresses go to 320). One collection is one SQLite file (.sqlite); get_collection says which is open, \
 create_collection or open_collection to start. \
 Items and sets have a UUID id that never changes and a unique name that can; tools take either. \
 To add something someone bought: look up the facts yourself first (the manufacturer's product \

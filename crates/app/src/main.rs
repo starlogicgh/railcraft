@@ -628,6 +628,8 @@ impl RailCraftApp {
                 if ui.button("Reset view").clicked() {
                     self.canvas.view = canvas::View::default();
                 }
+                ui.separator();
+                ui.menu_button("Theme", theme::menu);
             });
 
             let file = doc
@@ -643,7 +645,7 @@ impl RailCraftApp {
                 egui::Align2::CENTER_CENTER,
                 title,
                 egui::FontId::proportional(12.5),
-                theme::TEXT,
+                theme::text(),
             );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -656,12 +658,12 @@ impl RailCraftApp {
         let status = self.mcp.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (color, text, tip) = match &status {
             McpStatus::Starting => (
-                theme::WARN,
+                theme::warn(),
                 "Agent".to_owned(),
                 "Starting the MCP server…".to_owned(),
             ),
             McpStatus::Running(addr) => (
-                theme::OK,
+                theme::ok(),
                 format!("Agent :{}", addr.port()),
                 format!(
                     "Agents can edit this layout over MCP at http://{addr}/mcp\n\
@@ -669,17 +671,17 @@ impl RailCraftApp {
                 ),
             ),
             McpStatus::Failed(e) => (
-                theme::ERROR,
+                theme::error(),
                 "Agent".to_owned(),
                 format!("Agent access failed: {e}"),
             ),
             McpStatus::Disabled => (
-                theme::TEXT_WEAK,
+                theme::text_weak(),
                 "Agent off".to_owned(),
                 "RAILCRAFT_MCP_PORT=off".to_owned(),
             ),
         };
-        ui.label(RichText::new(text).color(theme::TEXT_WEAK))
+        ui.label(RichText::new(text).color(theme::text_weak()))
             .on_hover_text(tip);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
         ui.painter().circle_filled(rect.center(), 3.5, color);
@@ -723,11 +725,11 @@ impl RailCraftApp {
                             };
                             ui.label(format!("{} pieces · {gap}", p.pieces.len()));
                             ui.label(
-                                RichText::new("Enter to accept · Esc to cancel").color(theme::TEXT_WEAK),
+                                RichText::new("Enter to accept · Esc to cancel").color(theme::text_weak()),
                             );
                         }
                         Some(Err(e)) => {
-                            ui.label(RichText::new(e).color(theme::WARN));
+                            ui.label(RichText::new(e).color(theme::warn()));
                         }
                         None => {}
                     }
@@ -780,11 +782,11 @@ impl RailCraftApp {
                         (1, None) => "1 item selected".to_owned(),
                         (n, _) => format!("{n} items selected"),
                     };
-                    ui.label(RichText::new(what).color(theme::TEXT_WEAK));
+                    ui.label(RichText::new(what).color(theme::text_weak()));
                 }
                 tool => {
                     ui.label(RichText::new(tool.label()).strong());
-                    ui.label(RichText::new(tool.hint()).color(theme::TEXT_WEAK));
+                    ui.label(RichText::new(tool.hint()).color(theme::text_weak()));
                 }
             }
 
@@ -795,12 +797,12 @@ impl RailCraftApp {
                     .on_hover_text("Show the rail height at every joint (H)");
                 ui.toggle_value(&mut self.canvas.show_articles, "Articles")
                     .on_hover_text("Show each piece's article number (N)");
-                ui.label(RichText::new("Show").color(theme::TEXT_WEAK));
+                ui.label(RichText::new("Show").color(theme::text_weak()));
                 ui.separator();
                 for mode in ColorMode::ALL.into_iter().rev() {
                     ui.selectable_value(&mut self.canvas.color_mode, mode, mode.label());
                 }
-                ui.label(RichText::new("Colour").color(theme::TEXT_WEAK));
+                ui.label(RichText::new("Colour").color(theme::text_weak()));
             });
         });
     }
@@ -879,7 +881,7 @@ impl RailCraftApp {
 
     fn status_bar(&self, ui: &mut egui::Ui, doc: &Document) {
         ui.horizontal_centered(|ui| {
-            let weak = |s: String| RichText::new(s).color(theme::TEXT_WEAK).size(11.5);
+            let weak = |s: String| RichText::new(s).color(theme::text_weak()).size(11.5);
             ui.label(weak(format!("{:.0}%", self.canvas.view.scale * 100.0)))
                 .on_hover_text("Zoom: screen points per 100 mm");
             ui.separator();
@@ -913,13 +915,13 @@ impl RailCraftApp {
                 ui.separator();
                 ui.label(
                     RichText::new(format!("{conflicts} height conflicts"))
-                        .color(theme::ERROR)
+                        .color(theme::error())
                         .size(11.5),
                 );
             }
             if let Some(msg) = &self.message {
                 ui.separator();
-                ui.label(RichText::new(msg).color(theme::WARN).size(11.5));
+                ui.label(RichText::new(msg).color(theme::warn()).size(11.5));
             }
         });
     }
@@ -989,7 +991,7 @@ impl RailCraftApp {
 
     /// Options for the 3D view: what to show (and export), fit, export.
     fn options_3d(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Show").color(theme::TEXT_WEAK));
+        ui.label(RichText::new("Show").color(theme::text_weak()));
         for group in railcraft_document::ModelGroup::ALL {
             let mut on = self.view3d.groups.contains(&group);
             if ui.toggle_value(&mut on, group.name()).changed() {
@@ -1044,6 +1046,7 @@ fn nearest_open_end(doc: &Document, piece: u64, at: DVec2) -> Option<EndRef> {
 
 impl eframe::App for RailCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        theme::sync(ui.ctx());
         let shared = self.doc.clone();
         let mut doc = shared.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -1056,35 +1059,35 @@ impl eframe::App for RailCraftApp {
 
         self.keyboard(ui, &mut doc);
 
-        let line = egui::Stroke::new(1.0, theme::LINE);
+        let line = egui::Stroke::new(1.0, theme::line());
         egui::Panel::top("menubar")
-            .frame(theme::bar(theme::CHROME, Margin::symmetric(8, 3)).stroke(line))
+            .frame(theme::bar(theme::chrome(), Margin::symmetric(8, 3)).stroke(line))
             .show_separator_line(false)
             .show(ui, |ui| self.menu_bar(ui, &mut doc));
         egui::Panel::top("options")
             .exact_size(32.0)
-            .frame(theme::bar(theme::PANEL, Margin::symmetric(8, 0)))
+            .frame(theme::bar(theme::panel(), Margin::symmetric(8, 0)))
             .show(ui, |ui| self.options_bar(ui, &mut doc));
         egui::Panel::bottom("status")
             .exact_size(22.0)
-            .frame(theme::bar(theme::CHROME, Margin::symmetric(8, 0)))
+            .frame(theme::bar(theme::chrome(), Margin::symmetric(8, 0)))
             .show(ui, |ui| self.status_bar(ui, &doc));
         egui::Panel::left("tools")
             .exact_size(40.0)
             .resizable(false)
-            .frame(theme::bar(theme::CHROME, Margin::symmetric(0, 6)))
+            .frame(theme::bar(theme::chrome(), Margin::symmetric(0, 6)))
             .show(ui, |ui| self.tool_strip(ui));
         egui::Panel::right("rail")
             .exact_size(38.0)
             .resizable(false)
-            .frame(theme::bar(theme::CHROME, Margin::symmetric(0, 6)))
+            .frame(theme::bar(theme::chrome(), Margin::symmetric(0, 6)))
             .show(ui, |ui| self.panel_rail(ui));
 
         if self.dock.library && !self.dock.hidden {
             egui::Panel::left("library")
                 .default_size(250.0)
                 .size_range(180.0..=420.0)
-                .frame(theme::bar(theme::PANEL, Margin::ZERO))
+                .frame(theme::bar(theme::panel(), Margin::ZERO))
                 .show(ui, |ui| self.library(ui, &mut doc));
         }
         let dock_open = !self.dock.hidden && (self.dock.top.is_some() || self.dock.bottom.is_some());
@@ -1092,7 +1095,7 @@ impl eframe::App for RailCraftApp {
             egui::Panel::right("dock")
                 .default_size(290.0)
                 .size_range(220.0..=480.0)
-                .frame(theme::bar(theme::PANEL, Margin::ZERO))
+                .frame(theme::bar(theme::panel(), Margin::ZERO))
                 .show(ui, |ui| self.dock(ui, &mut doc));
         }
 
@@ -1100,7 +1103,7 @@ impl eframe::App for RailCraftApp {
         self.connection_plan(&doc);
         let preview = self.plan_preview(&doc);
         let events = egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::CANVAS))
+            .frame(egui::Frame::NONE.fill(theme::canvas()))
             .show(ui, |ui| {
                 if self.view_mode == ViewMode::ThreeD {
                     match &self.render_state {

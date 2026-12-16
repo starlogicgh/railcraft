@@ -6,7 +6,7 @@ use railcraft_ui::theme;
 pub const FIELD_WIDTH: f32 = 230.0;
 
 pub fn weak(s: impl Into<String>) -> RichText {
-    RichText::new(s.into()).color(theme::TEXT_WEAK)
+    RichText::new(s.into()).color(theme::text_weak())
 }
 
 /// A labelled row in a two-column grid.

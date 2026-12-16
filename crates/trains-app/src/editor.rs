@@ -204,7 +204,7 @@ impl TrainsApp {
             if ed.changed_elsewhere {
                 ui.label(
                     RichText::new("Changed elsewhere too; Save overwrites, Revert reloads.")
-                        .color(theme::WARN),
+                        .color(theme::warn()),
                 );
             } else if dirty {
                 ui.label(weak("Unsaved changes  ⌘↩"));
@@ -274,7 +274,8 @@ impl TrainsApp {
 
         let kind = ed.item_draft.kind.unwrap_or(view.kind);
         let mut tabs = vec![(Tab::General, "General"), (Tab::Model, "Model")];
-        if kind.is_rolling_stock() {
+        // Buildings and accessories get the tab once they have a decoder.
+        if kind.is_digital() || !view.decoders.is_empty() {
             tabs.push((Tab::Digital, "Digital"));
         }
         if kind.is_powered() {
@@ -310,7 +311,7 @@ impl TrainsApp {
                     row(
                         ui,
                         "Category",
-                        "Free text: steam, diesel, electric, EMU, coach, freight car, station, signal…",
+                        "Free text: steam, diesel, electric, EMU, coach, freight car, station, home signal…",
                         |ui| {
                             let suggestions: &[&str] = match kind {
                                 ItemKind::Locomotive => &["steam", "diesel", "electric", "shunter"],
@@ -332,9 +333,30 @@ impl TrainsApp {
                                     "bridge",
                                     "platform",
                                 ],
-                                ItemKind::Accessory => {
-                                    &["signal", "catenary", "lighting", "figures", "vehicles", "scenery"]
-                                }
+                                ItemKind::Signal => &[
+                                    "home signal",
+                                    "distant signal",
+                                    "block signal",
+                                    "shunting signal",
+                                    "semaphore",
+                                    "light signal",
+                                ],
+                                ItemKind::Accessory => &[
+                                    "catenary",
+                                    "lighting",
+                                    "figures",
+                                    "vehicles",
+                                    "scenery",
+                                    "level crossing",
+                                ],
+                                ItemKind::Decoder => &[
+                                    "loco decoder",
+                                    "sound decoder",
+                                    "function decoder",
+                                    "switch decoder",
+                                    "signal decoder",
+                                    "feedback module",
+                                ],
                                 ItemKind::Other => &[],
                             };
                             fields::suggest(ui, salt(&id, "category"), &mut f.category, suggestions);
@@ -398,6 +420,12 @@ impl TrainsApp {
                                 "Preiser",
                                 "Kibri",
                                 "Vollmer",
+                                "ESU",
+                                "Zimo",
+                                "Lenz",
+                                "Uhlenbrock",
+                                "Littfinski",
+                                "Tams",
                             ],
                         )
                     });
@@ -562,17 +590,23 @@ impl TrainsApp {
                                 }
                             });
                         });
-                        row(ui, "DCC address", "1–127 short, up to 10239 long", |ui| {
-                            fields::integer(ui, salt(&did, "dcc"), &mut f.dcc_address, "")
-                        });
+                        row(
+                            ui,
+                            "DCC address",
+                            "Locos: 1–127 short, up to 10239 long. Accessories: 1–2048",
+                            |ui| fields::integer(ui, salt(&did, "dcc"), &mut f.dcc_address, ""),
+                        );
                         if f.dcc_address.is_some_and(|a| a <= 127) {
                             row(ui, "Long address", "Use the long form for 1–127 too", |ui| {
                                 fields::yes_no(ui, salt(&did, "long"), &mut f.dcc_long_address)
                             });
                         }
-                        row(ui, "MM address", "Märklin Motorola, 1–255", |ui| {
-                            fields::integer(ui, salt(&did, "mm"), &mut f.mm_address, "")
-                        });
+                        row(
+                            ui,
+                            "MM address",
+                            "Märklin Motorola: locos 1–255, accessories 1–320",
+                            |ui| fields::integer(ui, salt(&did, "mm"), &mut f.mm_address, ""),
+                        );
                         row(
                             ui,
                             "mfx UID",
@@ -626,7 +660,7 @@ impl TrainsApp {
                                         "Address {a} is also used by {}",
                                         names.join(", ")
                                     ))
-                                    .color(theme::WARN),
+                                    .color(theme::warn()),
                                 );
                             }
                         }
@@ -829,14 +863,15 @@ impl TrainsApp {
         ui.separator();
         if !view.undetectable.is_empty() {
             ui.label(
-                RichText::new(format!("Not detectable: {}", view.undetectable.join(", "))).color(theme::WARN),
+                RichText::new(format!("Not detectable: {}", view.undetectable.join(", ")))
+                    .color(theme::warn()),
             )
             .on_hover_text(
                 "Occupancy detection can't see these; put a detectable vehicle at the end of the train.",
             );
         }
         if view.members.iter().any(|m| m.kind.is_powered()) && view.powered == 0 {
-            ui.label(RichText::new("No locomotive or powered unit").color(theme::WARN));
+            ui.label(RichText::new("No locomotive or powered unit").color(theme::warn()));
         }
 
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {

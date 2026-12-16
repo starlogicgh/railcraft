@@ -12,10 +12,10 @@ CREATE TABLE collection ( -- The collection itself: one row.
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
-CREATE TABLE item ( -- Everything in the collection: rolling stock, buildings, accessories.
+CREATE TABLE item ( -- Everything in the collection: rolling stock, buildings, signals, accessories, decoders.
     id TEXT PRIMARY KEY, -- UUID
     name TEXT NOT NULL UNIQUE COLLATE NOCASE, -- unique in the collection, can change
-    kind TEXT NOT NULL CHECK (kind IN ('locomotive', 'powered_unit', 'car', 'building', 'accessory', 'other')),
+    kind TEXT NOT NULL CHECK (kind IN ('locomotive', 'powered_unit', 'car', 'building', 'signal', 'accessory', 'decoder', 'other')),
     category TEXT, -- steam, diesel, electric; passenger, freight; station, signal, ...
     status TEXT CHECK (status IN ('owned', 'ordered', 'wishlist', 'sold', 'in_repair', 'lent')),
     -- The prototype.
@@ -68,11 +68,11 @@ CREATE TABLE item_tag ( -- Free tags.
     PRIMARY KEY (item_id, tag)
 );
 
-CREATE TABLE decoder ( -- Digital decoders in an item: a loco's drive decoder, a car's function decoder, ...
+CREATE TABLE decoder ( -- Digital decoders in an item: a loco's drive decoder, a car's function decoder, a signal's accessory decoder, ...
     id TEXT PRIMARY KEY, -- UUID
     item_id TEXT NOT NULL REFERENCES item(id) ON DELETE CASCADE,
     position INTEGER NOT NULL DEFAULT 0,
-    purpose TEXT CHECK (purpose IN ('drive', 'function', 'sound')),
+    purpose TEXT CHECK (purpose IN ('drive', 'function', 'sound', 'accessory')),
     manufacturer TEXT,
     model TEXT,
     firmware TEXT,
@@ -80,7 +80,7 @@ CREATE TABLE decoder ( -- Digital decoders in an item: a loco's drive decoder, a
     protocols TEXT, -- comma-separated: dcc, mm1, mm2, mfx, mfx_plus, sx1, sx2, analog_dc, analog_ac
     dcc_address INTEGER CHECK (dcc_address BETWEEN 1 AND 10239),
     dcc_long_address INTEGER, -- 1: the long (extended) address is used
-    mm_address INTEGER CHECK (mm_address BETWEEN 1 AND 255), -- Märklin Motorola
+    mm_address INTEGER CHECK (mm_address BETWEEN 1 AND 320), -- Märklin Motorola: 1-255, accessories 1-320
     mfx_uid TEXT, -- mfx decoder UID, 8 hex digits
     sx_address INTEGER CHECK (sx_address BETWEEN 0 AND 111), -- Selectrix
     speed_steps INTEGER,

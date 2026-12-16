@@ -61,7 +61,10 @@ choice! {
         PoweredUnit = "powered_unit" / "Powered unit",
         Car = "car" / "Car",
         Building = "building" / "Building",
+        Signal = "signal" / "Signal",
         Accessory = "accessory" / "Accessory",
+        /// A decoder on its own: a spare, or a switch or signal decoder.
+        Decoder = "decoder" / "Decoder",
         Other = "other" / "Other",
     }
 }
@@ -70,6 +73,11 @@ impl ItemKind {
     /// Runs on track: can go into sets and onto the layout.
     pub fn is_rolling_stock(self) -> bool {
         matches!(self, Self::Locomotive | Self::PoweredUnit | Self::Car)
+    }
+
+    /// Usually digital: shows its decoders and addresses.
+    pub fn is_digital(self) -> bool {
+        self.is_rolling_stock() || matches!(self, Self::Signal | Self::Decoder)
     }
 
     /// Has its own drive: gets driving settings.
@@ -109,6 +117,8 @@ choice! {
         Drive = "drive" / "Drive",
         Function = "function" / "Function",
         Sound = "sound" / "Sound",
+        /// Switches turnouts, signals or lights (accessory addresses).
+        Accessory = "accessory" / "Accessory",
     }
 }
 

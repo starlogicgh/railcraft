@@ -8,15 +8,10 @@ use railcraft_core::{
 };
 use railcraft_document::{Document, EndRef, ShapeGeometry};
 
-const BACKGROUND: Color32 = crate::theme::CANVAS;
-const GRID: Color32 = Color32::from_rgb(36, 38, 42);
-const NO_BLOCK: Color32 = Color32::from_rgb(88, 94, 102);
-const RAIL: Color32 = Color32::from_rgb(205, 208, 212);
-const JOINT: Color32 = Color32::from_rgb(18, 20, 22);
-const OPEN_END: Color32 = Color32::from_rgb(230, 160, 40);
-const SELECTED: Color32 = Color32::from_rgb(90, 200, 255);
-const HOVER: Color32 = Color32::from_rgb(200, 205, 210);
-const CONFLICT: Color32 = Color32::from_rgb(235, 60, 60);
+/// The plan's colours follow the theme.
+fn pal() -> &'static crate::theme::Palette {
+    crate::theme::palette()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -198,7 +193,7 @@ fn c32(c: Color) -> Color32 {
 }
 
 fn dim(c: Color32) -> Color32 {
-    c.lerp_to_gamma(BACKGROUND, 0.55)
+    c.lerp_to_gamma(pal().canvas, 0.55)
 }
 
 /// Blue (low) through green and yellow to red (high).
@@ -397,7 +392,7 @@ pub fn show(
 
     // --- Drawing ----------------------------------------------------------------------
     let view = &state.view;
-    painter.rect_filled(rect, 0.0, BACKGROUND);
+    painter.rect_filled(rect, 0.0, pal().canvas);
     draw_grid(&painter, rect, view);
 
     let to_screen = |pts: &[DVec2]| {
@@ -429,7 +424,7 @@ pub fn show(
                             ColorMode::Block => p
                                 .block
                                 .and_then(|b| layout.block(b))
-                                .map_or(NO_BLOCK, |b| c32(b.color)),
+                                .map_or(pal().no_block, |b| c32(b.color)),
                             ColorMode::Height => {
                                 let t = if hi > lo {
                                     ((report.piece_height(p.id) - lo) / (hi - lo)) as f32
@@ -443,11 +438,11 @@ pub fn show(
                     },
                     |p| {
                         if sel.pieces.contains(&p.id.0) {
-                            Some(SELECTED)
+                            Some(pal().selected)
                         } else if conflicted.contains(&p.id) {
-                            Some(CONFLICT)
+                            Some(pal().conflict)
                         } else if Some(p.id) == hovered_piece {
-                            Some(HOVER)
+                            Some(pal().hover)
                         } else {
                             None
                         }
@@ -464,7 +459,10 @@ pub fn show(
                     draw_shape(&painter, rect, view, shape, layer.locked);
                     if sel.shapes.contains(&shape.id.0) {
                         let outline = to_screen(&shape.outline());
-                        painter.add(egui::Shape::closed_line(outline, Stroke::new(2.0, SELECTED)));
+                        painter.add(egui::Shape::closed_line(
+                            outline,
+                            Stroke::new(2.0, pal().selected),
+                        ));
                     }
                 }
             }
@@ -514,7 +512,7 @@ pub fn show(
     for c in &report.conflicts {
         if let HeightConflict::Clearance { at, .. } = c {
             let p = view.to_screen(rect, *at);
-            painter.circle_stroke(p, 9.0, Stroke::new(2.5, CONFLICT));
+            painter.circle_stroke(p, 9.0, Stroke::new(2.5, pal().conflict));
         }
     }
     // Planned connection, not laid yet.
@@ -528,11 +526,11 @@ pub fn show(
                 .collect();
             painter.add(egui::Shape::line(
                 pts.clone(),
-                Stroke::new(bed_px, SELECTED.gamma_multiply(0.28)),
+                Stroke::new(bed_px, pal().selected.gamma_multiply(0.28)),
             ));
             painter.extend(egui::Shape::dashed_line(
                 &pts,
-                Stroke::new(1.5, SELECTED),
+                Stroke::new(1.5, pal().selected),
                 6.0,
                 4.0,
             ));
@@ -545,7 +543,7 @@ pub fn show(
                     view.to_screen(rect, c.pos - across),
                     view.to_screen(rect, c.pos + across),
                 ],
-                Stroke::new(1.5, SELECTED),
+                Stroke::new(1.5, pal().selected),
             );
         }
     }
@@ -558,12 +556,12 @@ pub fn show(
         if sel.end == Some(end) || sel.other_end == Some(end) {
             let dir = DVec2::from_angle(c.heading);
             let tip = view.to_screen(rect, c.pos + dir * (30.0 / view.scale as f64).min(60.0));
-            painter.arrow(p, tip - p, Stroke::new(2.5, SELECTED));
-            painter.circle_stroke(p, 7.0, Stroke::new(2.5, SELECTED));
+            painter.arrow(p, tip - p, Stroke::new(2.5, pal().selected));
+            painter.circle_stroke(p, 7.0, Stroke::new(2.5, pal().selected));
         } else if hovered_end == Some(end) {
-            painter.circle_stroke(p, 7.0, Stroke::new(2.0, OPEN_END));
+            painter.circle_stroke(p, 7.0, Stroke::new(2.0, pal().open_end));
         }
-        painter.circle_filled(p, 4.0, OPEN_END);
+        painter.circle_filled(p, 4.0, pal().open_end);
     }
 
     // Tool previews.
@@ -571,14 +569,14 @@ pub fn show(
         && (state.tool == Tool::Rect || state.box_select)
     {
         let r = egui::Rect::from_two_pos(view.to_screen(rect, a), view.to_screen(rect, b));
-        painter.rect_stroke(r, 0.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Middle);
+        painter.rect_stroke(r, 0.0, Stroke::new(1.5, pal().selected), egui::StrokeKind::Middle);
     }
     if !state.draft.is_empty() {
         let mut pts = to_screen(&state.draft);
         if let Some(p) = response.hover_pos() {
             pts.push(p);
         }
-        painter.add(egui::Shape::line(pts, Stroke::new(1.5, SELECTED)));
+        painter.add(egui::Shape::line(pts, Stroke::new(1.5, pal().selected)));
     }
 
     if state.tool != Tool::Select && response.hovered() {
@@ -634,7 +632,7 @@ fn draw_height_labels(
             }
             labelled.push(c.pos);
             let color = if p.height.is_some() {
-                crate::theme::ACCENT
+                crate::theme::accent()
             } else {
                 Color32::from_gray(225)
             };
@@ -683,7 +681,7 @@ fn draw_track(
         for pts in paths {
             painter.add(egui::Shape::line(to_screen(pts), Stroke::new(bed_px, c)));
         }
-        let rail = Stroke::new((1.2 * view.scale).clamp(1.0, 3.0), RAIL);
+        let rail = Stroke::new((1.2 * view.scale).clamp(1.0, 3.0), pal().rail);
         for pts in paths {
             if show_rails {
                 for side in [-1.0, 1.0] {
@@ -693,12 +691,12 @@ fn draw_track(
                     ));
                 }
             } else {
-                painter.add(egui::Shape::line(to_screen(pts), Stroke::new(1.0, RAIL)));
+                painter.add(egui::Shape::line(to_screen(pts), Stroke::new(1.0, pal().rail)));
             }
         }
     }
     // Rail joints: a dark line across the bed at every track end.
-    let joint = Stroke::new(2.0, JOINT);
+    let joint = Stroke::new(2.0, pal().joint);
     for piece in pieces {
         for c in piece.world_connectors() {
             let across = DVec2::from_angle(c.heading).perp() * (bed_width / 2.0);
@@ -804,18 +802,13 @@ fn draw_bench_marks(
     }
     for w in &bench.warnings {
         let p = view.to_screen(rect, w.at);
-        painter.circle(
-            p,
-            8.0,
-            Color32::from_rgb(70, 50, 10),
-            Stroke::new(1.5, crate::theme::WARN),
-        );
+        painter.circle(p, 8.0, pal().warn_bg, Stroke::new(1.5, crate::theme::warn()));
         painter.text(
             p,
             egui::Align2::CENTER_CENTER,
             "!",
             egui::FontId::proportional(11.0),
-            crate::theme::WARN,
+            crate::theme::warn(),
         );
     }
 }
@@ -921,7 +914,7 @@ fn draw_grid(painter: &egui::Painter, rect: egui::Rect, view: &View) {
     }
     let min = view.to_world(rect, rect.left_bottom());
     let max = view.to_world(rect, rect.right_top());
-    let stroke = Stroke::new(1.0, GRID);
+    let stroke = Stroke::new(1.0, pal().grid);
 
     let mut x = (min.x / step).floor() * step;
     while x <= max.x {

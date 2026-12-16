@@ -36,7 +36,7 @@ fn kind_label(kind: LayerKindView) -> &'static str {
 }
 
 fn weak(text: impl Into<String>) -> RichText {
-    RichText::new(text).color(theme::TEXT_WEAK)
+    RichText::new(text).color(theme::text_weak())
 }
 
 /// A small square colour button that opens a picker.
@@ -56,12 +56,12 @@ fn close_button(ui: &mut egui::Ui, strip: Rect, id: &str) -> bool {
         .interact(rect, ui.scope_id().with(id), Sense::click())
         .on_hover_text("Close panel");
     if response.hovered() {
-        ui.painter().rect_filled(rect, 3.0, theme::HOVER_BG);
+        ui.painter().rect_filled(rect, 3.0, theme::hover_bg());
     }
     let color = if response.hovered() {
-        Color32::WHITE
+        theme::strong()
     } else {
-        theme::TEXT_WEAK
+        theme::text_weak()
     };
     icons::paint(ui.painter(), rect.shrink(4.0), Icon::Close, color);
     response.clicked()
@@ -72,9 +72,12 @@ fn close_button(ui: &mut egui::Ui, strip: Rect, id: &str) -> bool {
 fn tab_strip(ui: &mut egui::Ui, titles: &[&str], current: usize) -> (Option<usize>, bool) {
     let mut picked = None;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, theme::CHROME);
-    ui.painter()
-        .hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, theme::LINE));
+    ui.painter().rect_filled(rect, 0.0, theme::chrome());
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, theme::line()),
+    );
     let mut x = rect.left() + 10.0;
     for (i, title) in titles.iter().enumerate() {
         let active = i == current;
@@ -89,11 +92,11 @@ fn tab_strip(ui: &mut egui::Ui, titles: &[&str], current: usize) -> (Option<usiz
         );
         let response = ui.interact(tab, ui.scope_id().with(("tab", i)), Sense::click());
         let color = if active {
-            theme::TEXT
+            theme::text()
         } else if response.hovered() {
-            Color32::WHITE
+            theme::strong()
         } else {
-            theme::TEXT_WEAK
+            theme::text_weak()
         };
         ui.painter()
             .galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, color);
@@ -101,7 +104,7 @@ fn tab_strip(ui: &mut egui::Ui, titles: &[&str], current: usize) -> (Option<usiz
             ui.painter().hline(
                 tab.x_range().shrink(2.0),
                 rect.bottom() - 1.5,
-                Stroke::new(2.0, theme::ACCENT),
+                Stroke::new(2.0, theme::accent()),
             );
         }
         if response.clicked() {
@@ -125,12 +128,14 @@ fn list_row(
     let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ROW_HEIGHT));
     let response = ui.interact(rect, ui.scope_id().with(("row", id)), Sense::click());
     if highlighted {
-        ui.painter().rect_filled(rect, 0.0, theme::ACTIVE_BG);
-        ui.painter()
-            .vline(rect.left() + 1.0, rect.y_range(), Stroke::new(2.0, theme::ACCENT));
+        ui.painter().rect_filled(rect, 0.0, theme::active_bg());
+        ui.painter().vline(
+            rect.left() + 1.0,
+            rect.y_range(),
+            Stroke::new(2.0, theme::accent()),
+        );
     } else if ui.rect_contains_pointer(rect) {
-        ui.painter()
-            .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 10));
+        ui.painter().rect_filled(rect, 0.0, theme::row_hover());
     }
     let inner = rect.shrink2(vec2(8.0, 0.0));
     ui.scope_builder(
@@ -180,7 +185,7 @@ impl RailCraftApp {
         ui.painter().hline(
             ui.max_rect().x_range(),
             ui.cursor().top(),
-            Stroke::new(1.0, theme::LINE),
+            Stroke::new(1.0, theme::line()),
         );
 
         let filter = self.library_filter.trim().to_lowercase();
@@ -223,7 +228,11 @@ impl RailCraftApp {
                         });
                     for piece in pieces {
                         let mut response = list_row(ui, &piece.article, false, |ui| {
-                            ui.label(RichText::new(&piece.article).monospace().color(theme::TEXT_WEAK));
+                            ui.label(
+                                RichText::new(&piece.article)
+                                    .monospace()
+                                    .color(theme::text_weak()),
+                            );
                             ui.label(&piece.name);
                         });
                         if let Some(note) = &piece.note {
@@ -259,7 +268,7 @@ impl RailCraftApp {
                 ui.painter().hline(
                     ui.max_rect().x_range(),
                     ui.cursor().top(),
-                    Stroke::new(1.0, theme::LINE),
+                    Stroke::new(1.0, theme::line()),
                 );
             }
             let height = ui.available_height();
@@ -486,7 +495,7 @@ impl RailCraftApp {
                     let max = doc.layout().height_rules.max_grade_percent;
                     let text = format!("{:.2} %", p.grade_percent);
                     if p.grade_percent > max + 1e-6 {
-                        ui.colored_label(theme::ERROR, text);
+                        ui.colored_label(theme::error(), text);
                     } else {
                         ui.label(text);
                     }
@@ -678,7 +687,7 @@ impl RailCraftApp {
                             && icons::small(
                                 ui,
                                 Icon::Trash,
-                                theme::TEXT,
+                                theme::text(),
                                 "Delete layer (contents move to another layer)",
                             )
                             .clicked()
@@ -696,13 +705,13 @@ impl RailCraftApp {
                                 app.report(r);
                             }));
                         }
-                        if icons::small(ui, Icon::Down, theme::TEXT, "Move down").clicked() {
+                        if icons::small(ui, Icon::Down, theme::text(), "Move down").clicked() {
                             action = Some(Box::new(move |app, doc| {
                                 let r = doc.move_layer(id, false);
                                 app.report(r);
                             }));
                         }
-                        if icons::small(ui, Icon::Up, theme::TEXT, "Move up").clicked() {
+                        if icons::small(ui, Icon::Up, theme::text(), "Move up").clicked() {
                             action = Some(Box::new(move |app, doc| {
                                 let r = doc.move_layer(id, true);
                                 app.report(r);
@@ -742,7 +751,11 @@ impl RailCraftApp {
             };
             let row = list_row(ui, ("layer", id), active, |ui| {
                 let eye = if l.visible { Icon::Eye } else { Icon::EyeOff };
-                let eye_color = if l.visible { theme::TEXT } else { theme::TEXT_WEAK };
+                let eye_color = if l.visible {
+                    theme::text()
+                } else {
+                    theme::text_weak()
+                };
                 if icons::small(ui, eye, eye_color, "Show / hide").clicked() {
                     let visible = !l.visible;
                     action = Some(Box::new(move |app, doc| {
@@ -795,12 +808,12 @@ impl RailCraftApp {
                             icons::small(
                                 ui,
                                 Icon::Bench,
-                                theme::TEXT_WEAK,
+                                theme::text_weak(),
                                 "Generated from the track (Benchwork panel)",
                             );
                         }
                         let text = RichText::new(&l.name);
-                        let text = if active { text.color(Color32::WHITE) } else { text };
+                        let text = if active { text.color(theme::strong()) } else { text };
                         let name = ui
                             .add(egui::Label::new(text).sense(Sense::click()).selectable(false))
                             .on_hover_text(if generated {
@@ -825,9 +838,9 @@ impl RailCraftApp {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (lock, color) = if l.locked {
-                        (Icon::Lock, theme::WARN)
+                        (Icon::Lock, theme::warn())
                     } else {
-                        (Icon::Unlock, theme::TEXT_WEAK.gamma_multiply(0.7))
+                        (Icon::Unlock, theme::text_weak().gamma_multiply(0.7))
                     };
                     if icons::small(ui, lock, color, "Lock / unlock").clicked() {
                         let locked = !l.locked;
@@ -1010,7 +1023,7 @@ impl RailCraftApp {
                     if icons::small(
                         ui,
                         Icon::Trash,
-                        theme::TEXT_WEAK,
+                        theme::text_weak(),
                         "Delete block (keeps the track)",
                     )
                     .clicked()
@@ -1250,10 +1263,10 @@ impl RailCraftApp {
         ));
         ui.add_space(4.0);
         if view.warnings.is_empty() {
-            ui.label(RichText::new("No problems found").color(theme::OK));
+            ui.label(RichText::new("No problems found").color(theme::ok()));
         }
         for w in &view.warnings {
-            let text = RichText::new(&w.message).color(theme::WARN);
+            let text = RichText::new(&w.message).color(theme::warn());
             if ui
                 .add(egui::Label::new(text).sense(Sense::click()))
                 .on_hover_text("Click to select the pieces")
@@ -1353,11 +1366,11 @@ impl RailCraftApp {
         ui.add_space(6.0);
         let conflicts = doc.layout_view().conflicts;
         if conflicts.is_empty() {
-            ui.label(RichText::new("No height conflicts").color(theme::OK));
+            ui.label(RichText::new("No height conflicts").color(theme::ok()));
             return;
         }
         for c in conflicts {
-            let text = RichText::new(&c.message).color(theme::ERROR);
+            let text = RichText::new(&c.message).color(theme::error());
             if ui
                 .add(egui::Label::new(text).sense(Sense::click()))
                 .on_hover_text("Click to select the pieces")
