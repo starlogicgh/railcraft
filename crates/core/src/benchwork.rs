@@ -65,9 +65,13 @@ pub struct BenchworkSettings {
     pub leg_spacing: f64,
     /// Plywood for the top and the roadbed.
     pub sheet_thickness: f64,
-    /// Roadbed beyond the track bed, each side.
+    /// Roadbed beyond the track bed, each side (when no width is set).
     pub roadbed_margin: f64,
-    /// Open grid: how far the top of the frame is below height 0's roadbed.
+    /// Width of the roadbed under a single track; `None`: track bed plus
+    /// `roadbed_margin` each side.
+    pub roadbed_width: Option<f64>,
+    /// Open grid: from the top of the frame to the top of the roadbed under
+    /// track at height 0 (a riser there is this less the plywood).
     pub grid_drop: f64,
     /// Table: distance between risers under raised track.
     pub riser_spacing: f64,
@@ -76,8 +80,25 @@ pub struct BenchworkSettings {
     /// Cork underlay under the track.
     pub trackbed: TrackbedMode,
     pub trackbed_thickness: f64,
-    /// Underlay beyond the track bed, each side.
+    /// Underlay beyond the track bed, each side (when no width is set).
     pub trackbed_margin: f64,
+    /// Width of the underlay under a single track; `None`: track bed plus
+    /// `trackbed_margin` each side.
+    pub trackbed_width: Option<f64>,
+}
+
+impl BenchworkSettings {
+    /// Half the roadbed width under track with this half bed width.
+    pub fn roadbed_half(&self, half_bed: f64) -> f64 {
+        self.roadbed_width
+            .map_or(half_bed + self.roadbed_margin, |w| w / 2.0)
+    }
+
+    /// Half the trackbed width under track with this half bed width.
+    pub fn trackbed_half(&self, half_bed: f64) -> f64 {
+        self.trackbed_width
+            .map_or(half_bed + self.trackbed_margin, |w| w / 2.0)
+    }
 }
 
 impl Default for BenchworkSettings {
@@ -95,13 +116,15 @@ impl Default for BenchworkSettings {
             leg_size: 44.0,
             leg_spacing: 1200.0,
             sheet_thickness: 12.0,
-            roadbed_margin: 30.0,
+            roadbed_margin: 15.0,
+            roadbed_width: None,
             grid_drop: 100.0,
             riser_spacing: 300.0,
             min_riser: 20.0,
             trackbed: TrackbedMode::Auto,
             trackbed_thickness: 3.0,
             trackbed_margin: 5.0,
+            trackbed_width: None,
         }
     }
 }
@@ -368,6 +391,8 @@ struct Line {
     half_bed: f64,
     /// Gets a cork underlay.
     underlay: bool,
+    /// Carried by the benchwork (not a bridge or viaduct).
+    supported: bool,
     points: Vec<(DVec2, f64)>,
 }
 
@@ -427,6 +452,7 @@ fn sample_lines(
                 switchwork,
                 half_bed: track.bed_width / 2.0,
                 underlay,
+                supported: piece.support == crate::layout::TrackSupport::Benchwork,
                 points,
             });
         }
@@ -438,10 +464,10 @@ fn to_ls(points: &[(DVec2, f64)]) -> LineString<f64> {
     LineString::from(points.iter().map(|(p, _)| (p.x, p.y)).collect::<Vec<_>>())
 }
 
-/// The area along a route, `extra` wider than the track bed each side.
+/// The area along a route, `half` each side of the centre line.
 /// The ends reach 0.5 mm further so that strips of joined pieces overlap:
 /// strips that only touch leave a zero-width slit when merged.
-fn strip(line: &Line, extra: f64) -> MultiPolygon<f64> {
+fn strip(line: &Line, half: f64) -> MultiPolygon<f64> {
     const OVERLAP: f64 = 0.5;
     let mut points = line.points.clone();
     let n = points.len();
@@ -451,7 +477,7 @@ fn strip(line: &Line, extra: f64) -> MultiPolygon<f64> {
         points[0].0 += start * OVERLAP;
         points[n - 1].0 += end * OVERLAP;
     }
-    to_ls(&points).buffer_with_style(BufferStyle::new(line.half_bed + extra).line_cap(LineCap::Butt))
+    to_ls(&points).buffer_with_style(BufferStyle::new(half).line_cap(LineCap::Butt))
 }
 
 fn union_all(polys: impl IntoIterator<Item = MultiPolygon<f64>>) -> MultiPolygon<f64> {
@@ -507,7 +533,7 @@ pub fn generate(
     if lines.is_empty() {
         return out;
     }
-    let footprint = union_all(lines.iter().map(|l| strip(l, s.margin)));
+    let footprint = union_all(lines.iter().map(|l| strip(l, l.half_bed + s.margin)));
     let Some(bounds) = footprint.bounding_rect() else {
         return out;
     };
@@ -611,7 +637,7 @@ pub fn generate(
     let raised = |l: &Line| l.points.iter().any(|&(_, h)| h.abs() > 0.5);
     let carried: Vec<&Line> = lines
         .iter()
-        .filter(|l| s.style == BenchStyle::OpenGrid || raised(l))
+        .filter(|l| l.supported && (s.style == BenchStyle::OpenGrid || raised(l)))
         .collect();
     // Level track at one height makes one board; graded track another.
     let mut piece_lines: BTreeMap<PieceId, Vec<&Line>> = BTreeMap::new();
@@ -629,7 +655,7 @@ pub fn generate(
         groups.entry(key).or_default().extend(ls.iter().copied());
     }
     for group in groups.values() {
-        let area = union_all(group.iter().map(|l| strip(l, s.roadbed_margin)));
+        let area = union_all(group.iter().map(|l| strip(l, s.roadbed_half(l.half_bed))));
         for (m, module) in out.modules.iter().enumerate() {
             let clipped = area.intersection(&rect_poly(module.min, module.max));
             for poly in clipped {
@@ -674,7 +700,7 @@ pub fn generate(
 
     // Trackbed: cork strips under the track, level ones per height.
     let mut cork_groups: BTreeMap<Option<i64>, Vec<&Line>> = BTreeMap::new();
-    for l in lines.iter().filter(|l| l.underlay) {
+    for l in lines.iter().filter(|l| l.underlay && l.supported) {
         let (lo, hi) = l
             .points
             .iter()
@@ -686,7 +712,7 @@ pub fn generate(
     }
     let tb = s.trackbed_thickness;
     for group in cork_groups.values() {
-        let area = union_all(group.iter().map(|l| strip(l, s.trackbed_margin)));
+        let area = union_all(group.iter().map(|l| strip(l, s.trackbed_half(l.half_bed))));
         for (m, module) in out.modules.iter().enumerate() {
             for poly in area.intersection(&rect_poly(module.min, module.max)) {
                 if poly.unsigned_area() < 100.0 {
@@ -701,7 +727,7 @@ pub fn generate(
                             length += w[0].0.distance(w[1].0);
                             lo = lo.min(w[0].1.min(w[1].1));
                             hi = hi.max(w[0].1.max(w[1].1));
-                            width = width.max(2.0 * (l.half_bed + s.trackbed_margin));
+                            width = width.max(2.0 * s.trackbed_half(l.half_bed));
                             if !pieces.contains(&l.piece) {
                                 pieces.push(l.piece);
                             }
@@ -1072,7 +1098,7 @@ fn grid_risers(lines: &[&Line], supports: &[(DVec2, DVec2)], s: &BenchworkSettin
                     continue;
                 }
                 if !hits.iter().any(|h| (h.0 - along).abs() < 1.0 && h.3 == l.piece) {
-                    hits.push((along, hp + (hq - hp) * t, l.half_bed + s.roadbed_margin, l.piece));
+                    hits.push((along, hp + (hq - hp) * t, s.roadbed_half(l.half_bed), l.piece));
                 }
             }
         }
@@ -1128,12 +1154,12 @@ fn table_risers(lines: &[&Line], s: &BenchworkSettings) -> Vec<Riser> {
                     continue;
                 }
                 let dir = (b - a) / len;
-                let across = dir.perp() * (l.half_bed + s.roadbed_margin);
+                let across = dir.perp() * s.roadbed_half(l.half_bed);
                 let along = dir * (s.timber_thickness / 2.0);
                 out.push(Riser {
                     at,
                     height,
-                    width: 2.0 * (l.half_bed + s.roadbed_margin),
+                    width: 2.0 * s.roadbed_half(l.half_bed),
                     outline: vec![
                         at - across - along,
                         at - across + along,

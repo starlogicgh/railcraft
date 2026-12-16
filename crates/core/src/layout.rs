@@ -121,6 +121,28 @@ pub struct PlacedPiece {
     /// surrounding track (see [`crate::heights`]).
     #[serde(default)]
     pub height: Option<f64>,
+    /// What carries the piece: the generated benchwork, or nothing yet
+    /// (a bridge or viaduct).
+    #[serde(default, skip_serializing_if = "TrackSupport::is_default")]
+    pub support: TrackSupport,
+}
+
+/// What carries a piece of track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackSupport {
+    /// Roadbed, trackbed and risers from the generated benchwork.
+    #[default]
+    Benchwork,
+    /// No roadbed, trackbed or risers: the track spans a gap, for a
+    /// bridge or viaduct.
+    None,
+}
+
+impl TrackSupport {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Benchwork
+    }
 }
 
 impl PlacedPiece {
@@ -409,6 +431,7 @@ impl Layout {
             layer,
             block: None,
             height: None,
+            support: TrackSupport::Benchwork,
         });
         id
     }

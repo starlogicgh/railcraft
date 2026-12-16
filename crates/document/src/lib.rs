@@ -7,6 +7,7 @@
 
 mod views;
 
+pub use railcraft_core::TrackSupport;
 pub use views::*;
 
 use railcraft_catalog::{CatalogPiece, Category, TrackSystem, builtin_systems};
@@ -416,6 +417,7 @@ impl Document {
             block: p.block.map(|b| b.0),
             height_mm: p.height,
             grade_percent: round(self.report.grades.get(&p.id).copied().unwrap_or(0.0)),
+            support: p.support,
             connectors: p
                 .world_connectors()
                 .iter()
@@ -964,6 +966,21 @@ impl Document {
                 *field = v;
             }
         }
+        for (name, value, field) in [
+            ("roadbed_width", c.roadbed_width, &mut s.roadbed_width),
+            ("trackbed_width", c.trackbed_width, &mut s.trackbed_width),
+        ] {
+            match value {
+                Some(0.0) => *field = None,
+                Some(v) if !v.is_finite() || v < 10.0 => {
+                    return Err(OpError::InvalidSetting(format!(
+                        "{name} must be at least 10 mm (or 0 for automatic)"
+                    )));
+                }
+                Some(v) => *field = Some(v),
+                None => {}
+            }
+        }
         if s.max_module_width > s.max_module_length {
             return Err(OpError::InvalidSetting(
                 "max_module_width can't be more than max_module_length".into(),
@@ -1164,6 +1181,22 @@ impl Document {
         }
         for &id in ids {
             self.layout.piece_mut(PieceId(id)).expect("checked").block = block.map(BlockId);
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// Set what carries the pieces: the generated benchwork, or nothing
+    /// (track spanning a gap, for a bridge or viaduct).
+    pub fn set_track_support(&mut self, ids: &[u64], support: TrackSupport) -> Result<(), OpError> {
+        if ids.is_empty() {
+            return Err(OpError::NoPieces);
+        }
+        for &id in ids {
+            self.editable_piece(id)?;
+        }
+        for &id in ids {
+            self.layout.piece_mut(PieceId(id)).expect("checked").support = support;
         }
         self.changed();
         Ok(())

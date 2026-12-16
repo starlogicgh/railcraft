@@ -9,9 +9,10 @@ use std::path::Path;
 
 pub const DESIGN_EXTENSION: &str = "railcraft";
 /// 1: track pieces only. 2: layers, blocks, shapes and heights.
-/// 3: benchwork settings.
+/// 3: benchwork settings. 4: track support per piece (bridges) and
+/// roadbed/trackbed widths.
 /// Older versions load: missing parts get defaults (see `Layout::normalize`).
-pub const DESIGN_FORMAT_VERSION: u32 = 3;
+pub const DESIGN_FORMAT_VERSION: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {

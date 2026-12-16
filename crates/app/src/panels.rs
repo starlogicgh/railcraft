@@ -8,7 +8,7 @@ use crate::selection::Selection;
 use crate::{Pane, RailCraftApp, Renaming, theme};
 use eframe::egui::{self, Color32, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 use railcraft_catalog::Category;
-use railcraft_core::{BenchPartKind, BenchStyle, Color, TrackbedMode};
+use railcraft_core::{BenchPartKind, BenchStyle, Color, TrackSupport, TrackbedMode};
 use railcraft_document::{
     BenchworkChanges, BlockChanges, Document, LayerChanges, LayerKindView, LayerView, PieceView,
     ShapeGeometry, ShapeStyle,
@@ -413,6 +413,34 @@ impl RailCraftApp {
                     });
                 if let Some(block) = chosen {
                     let r = doc.set_pieces_block(&ids, block);
+                    self.report(r);
+                }
+                ui.end_row();
+
+                // Support.
+                ui.label(weak("Support")).on_hover_text(
+                    "What carries the track. None: no roadbed, trackbed or risers under it, \
+                     for a bridge or viaduct",
+                );
+                let current = pieces[0].support;
+                let same = pieces.iter().all(|p| p.support == current);
+                let name = |s: TrackSupport| match s {
+                    TrackSupport::Benchwork => "Benchwork",
+                    TrackSupport::None => "None (bridge, viaduct)",
+                };
+                let mut chosen = None;
+                egui::ComboBox::from_id_salt("piece_support")
+                    .selected_text(if same { name(current) } else { "(mixed)" })
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for s in [TrackSupport::Benchwork, TrackSupport::None] {
+                            if ui.selectable_label(same && s == current, name(s)).clicked() {
+                                chosen = Some(s);
+                            }
+                        }
+                    });
+                if let Some(support) = chosen {
+                    let r = doc.set_track_support(&ids, support);
                     self.report(r);
                 }
                 ui.end_row();
@@ -1053,6 +1081,8 @@ impl RailCraftApp {
         let view = doc.benchwork_view(false);
         let mut s = view.settings;
         let before = s;
+        // Track bed of the current system, for the automatic widths.
+        let half_bed = doc.systems()[self.current_system].gauge * 2.4 / 2.0;
         ui.checkbox(&mut s.enabled, "Generate benchwork from the track");
         if !s.enabled {
             ui.add_space(4.0);
@@ -1109,14 +1139,24 @@ impl RailCraftApp {
                     ui.label(weak("Plywood"));
                     mm(ui, &mut s.sheet_thickness, 3.0, 40.0);
                     ui.end_row();
-                    ui.label(weak("Roadbed margin"))
-                        .on_hover_text("Roadbed beyond the track bed, each side");
-                    mm(ui, &mut s.roadbed_margin, 0.0, 200.0);
+                    ui.label(weak("Roadbed width")).on_hover_text(
+                        "Width of the plywood roadbed under a single track. Auto: the track bed plus a margin each side",
+                    );
+                    let auto = 2.0 * (half_bed + s.roadbed_margin);
+                    width_setting(ui, &mut s.roadbed_width, auto);
                     ui.end_row();
                     if s.style == BenchStyle::OpenGrid {
-                        ui.label(weak("Grid drop"))
-                            .on_hover_text("How far the top of the frame is below height 0's roadbed");
-                        mm(ui, &mut s.grid_drop, 0.0, 500.0);
+                        ui.label(weak("Frame to roadbed")).on_hover_text(
+                            "From the top of the frame to the top of the roadbed under track at height 0. \
+                             Higher track gets longer risers.",
+                        );
+                        ui.horizontal(|ui| {
+                            mm(ui, &mut s.grid_drop, 0.0, 500.0);
+                            ui.label(weak(format!(
+                                "risers {:.0} mm",
+                                s.grid_drop - s.sheet_thickness
+                            )));
+                        });
                     } else {
                         ui.label(weak("Risers every"))
                             .on_hover_text("Under raised track on the table");
@@ -1153,8 +1193,11 @@ impl RailCraftApp {
                     });
                     ui.end_row();
                     if s.trackbed != TrackbedMode::Off {
-                        ui.label(weak("Trackbed margin")).on_hover_text("Underlay beyond the track bed, each side");
-                        mm(ui, &mut s.trackbed_margin, 0.0, 50.0);
+                        ui.label(weak("Trackbed width")).on_hover_text(
+                            "Width of the cork underlay under a single track. Auto: the track bed plus a margin each side",
+                        );
+                        let auto = 2.0 * (half_bed + s.trackbed_margin);
+                        width_setting(ui, &mut s.trackbed_width, auto);
                         ui.end_row();
                     }
                     ui.label(weak("Show"));
@@ -1183,6 +1226,8 @@ impl RailCraftApp {
                 trackbed: Some(s.trackbed),
                 trackbed_thickness: Some(s.trackbed_thickness),
                 trackbed_margin: Some(s.trackbed_margin),
+                roadbed_width: Some(s.roadbed_width.unwrap_or(0.0)),
+                trackbed_width: Some(s.trackbed_width.unwrap_or(0.0)),
             });
             if s.enabled && !before.enabled {
                 self.canvas.show_benchwork = true;
@@ -1375,4 +1420,34 @@ fn parts_list(ui: &mut egui::Ui, doc: &Document) {
             ui.label(RichText::new(parts.iter().map(|p| p.count).sum::<usize>().to_string()).strong());
             ui.end_row();
         });
+}
+
+/// A width that is automatic (`None`) or set: the field shows the width in
+/// use; editing it sets it, "Auto" goes back.
+fn width_setting(ui: &mut egui::Ui, value: &mut Option<f64>, auto: f64) {
+    ui.horizontal(|ui| {
+        let mut w = value.unwrap_or(auto);
+        if ui
+            .add(
+                egui::DragValue::new(&mut w)
+                    .suffix(" mm")
+                    .speed(1.0)
+                    .range(10.0..=500.0),
+            )
+            .changed()
+        {
+            *value = Some(w);
+        }
+        if value.is_some() {
+            if ui
+                .small_button("Auto")
+                .on_hover_text("Track bed plus a margin each side")
+                .clicked()
+            {
+                *value = None;
+            }
+        } else {
+            ui.label(weak("auto"));
+        }
+    });
 }

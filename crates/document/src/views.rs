@@ -5,7 +5,8 @@
 //! Colours are "#rrggbb" strings.
 
 use railcraft_core::{
-    BenchLayer, BenchPartKind, BenchStyle, BenchworkSettings, LayerKind, ShapeKind, TrackbedMode, glam::DVec2,
+    BenchLayer, BenchPartKind, BenchStyle, BenchworkSettings, LayerKind, ShapeKind, TrackSupport,
+    TrackbedMode, glam::DVec2,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,8 @@ pub struct PieceView {
     pub height_mm: Option<f64>,
     /// Steepest route through the piece, percent.
     pub grade_percent: f64,
+    /// benchwork (roadbed, trackbed, risers) or none (a bridge or viaduct).
+    pub support: TrackSupport,
     pub connectors: Vec<ConnectorView>,
 }
 
@@ -369,9 +372,12 @@ pub struct BenchworkChanges {
     pub leg_spacing: Option<f64>,
     /// Plywood for the top and the roadbed.
     pub sheet_thickness: Option<f64>,
-    /// Roadbed beyond the track bed, each side.
+    /// Roadbed beyond the track bed, each side; used when roadbed_width is automatic.
     pub roadbed_margin: Option<f64>,
-    /// Open grid: top of the frame below height 0's roadbed.
+    /// Roadbed width under a single track, mm; 0 = automatic (track bed plus roadbed_margin).
+    pub roadbed_width: Option<f64>,
+    /// Open grid: from the top of the frame to the top of the roadbed under
+    /// track at height 0; risers there are this less the plywood.
     pub grid_drop: Option<f64>,
     /// Table: distance between risers under raised track.
     pub riser_spacing: Option<f64>,
@@ -381,8 +387,10 @@ pub struct BenchworkChanges {
     /// Märklin C), on or off.
     pub trackbed: Option<TrackbedMode>,
     pub trackbed_thickness: Option<f64>,
-    /// Underlay beyond the track bed, each side.
+    /// Underlay beyond the track bed, each side; used when trackbed_width is automatic.
     pub trackbed_margin: Option<f64>,
+    /// Underlay width under a single track, mm; 0 = automatic (track bed plus trackbed_margin).
+    pub trackbed_width: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

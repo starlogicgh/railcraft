@@ -10,7 +10,7 @@ use railcraft_document::{
     BenchworkChanges, BenchworkView, BlockChanges, BlockView, ConnectResult, ConnectionPlan, DeleteResult,
     Document, EndRef, HeightRulesView, LayerChanges, LayerKindView, LayerView, LayoutView, ModelExport,
     ModelFormat, ModelGroup, OpError, PartLine, PieceInfo, PieceView, Placement, ShapeGeometry, ShapeStyle,
-    ShapeView, SharedDocument, SystemInfo,
+    ShapeView, SharedDocument, SystemInfo, TrackSupport,
 };
 use rmcp::{
     Json, ServerHandler, ServiceExt,
@@ -51,9 +51,11 @@ Heights: set_piece_heights hard-sets a piece's rail-top height; all other pieces
 from the track around them (even ramps between hard-set pieces, level beyond them). \
 get_layout lists height conflicts (too steep, steps, too little clearance) to fix. \
 Benchwork is generated from the track and its heights and follows every change: switch it on \
-with set_benchwork (style table or open_grid, sizes in mm), then get_benchwork gives the \
+with set_benchwork (style table or open_grid, sizes in mm; roadbed_width and trackbed_width \
+for a single track, grid_drop from frame top to roadbed top), then get_benchwork gives the \
 modules, a cut list, timber and plywood totals, and warnings to fix (risers too short, \
-roadbed without support, turnouts across module joints). It is drawn on its own generated \
+roadbed without support, turnouts across module joints). Pieces set to support none with \
+set_track_support get no roadbed, trackbed or risers (bridges, viaducts). It is drawn on its own generated \
 layers (frame, table top, risers, roadbed, trackbed = cork underlay): hide, lock or move them \
 with update_layer and move_layer, but they can't be drawn on or deleted. \
 The human user sees every change live in the RailCraft window.";
@@ -198,6 +200,15 @@ pub struct UpdateBlockParams {
 pub struct BlockParams {
     /// Block id from get_layout.
     pub block: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetSupportParams {
+    /// Piece ids from get_layout.
+    pub pieces: Vec<u64>,
+    /// benchwork: carried by roadbed, trackbed and risers (the default).
+    /// none: no benchwork under these pieces; the track spans a gap, for a bridge or viaduct.
+    pub support: TrackSupport,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -578,6 +589,17 @@ impl RailCraftServer {
         self.done(
             |d| d.set_pieces_block(&p.pieces, p.block),
             format!("Updated the block of {n} piece(s)."),
+        )
+    }
+
+    #[tool(
+        description = "Set what carries pieces: 'benchwork' (roadbed, trackbed and risers from the generated benchwork) or 'none' (no benchwork under them: the track spans a gap, for a bridge or viaduct). Heights are kept."
+    )]
+    async fn set_track_support(&self, Parameters(p): Parameters<SetSupportParams>) -> Result<String, String> {
+        let n = p.pieces.len();
+        self.done(
+            |d| d.set_track_support(&p.pieces, p.support),
+            format!("Set the support of {n} piece(s) to {:?}.", p.support).to_lowercase(),
         )
     }
 

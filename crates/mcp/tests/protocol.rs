@@ -61,6 +61,7 @@ async fn agent_builds_a_siding() {
         "update_block",
         "delete_block",
         "set_pieces_block",
+        "set_track_support",
         "add_shape",
         "update_shape",
         "delete_shapes",
@@ -287,6 +288,7 @@ async fn agent_generates_benchwork() {
     )["id"]
         .as_u64()
         .unwrap();
+    let first = last;
     for _ in 0..7 {
         let r = call(
             &client,
@@ -356,6 +358,44 @@ async fn agent_generates_benchwork() {
     assert_eq!(model["groups"], json!(["frame", "roadbed", "track"]));
     assert!(std::fs::read(&path).unwrap().starts_with(b"glTF"));
     std::fs::remove_dir_all(&dir).ok();
+
+    // A narrower roadbed uses less plywood; 0 goes back to automatic.
+    let wide = structured(&call(&client, "get_benchwork", json!({})).await)["plywood_m2"]
+        .as_f64()
+        .unwrap();
+    let narrow = call(
+        &client,
+        "set_benchwork",
+        json!({"roadbed_width": 50, "trackbed_width": 40, "grid_drop": 80}),
+    )
+    .await;
+    let narrow = structured(&narrow);
+    assert_eq!(narrow["settings"]["roadbed_width"], json!(50.0));
+    assert_eq!(narrow["settings"]["grid_drop"], json!(80.0));
+    assert!(narrow["plywood_m2"].as_f64().unwrap() < wide);
+    let auto = call(&client, "set_benchwork", json!({"roadbed_width": 0})).await;
+    assert_eq!(structured(&auto)["settings"]["roadbed_width"], json!(null));
+
+    // A piece on a bridge gets no roadbed or risers.
+    let r = call(
+        &client,
+        "set_track_support",
+        json!({"pieces": [first], "support": "none"}),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    let layout = call(&client, "get_layout", json!({})).await;
+    let pieces = structured(&layout)["pieces"].as_array().unwrap().clone();
+    let piece = pieces.iter().find(|p| p["id"] == json!(first)).unwrap();
+    assert_eq!(piece["support"], json!("none"));
+    let full = call(&client, "get_benchwork", json!({"include_parts": true})).await;
+    let parts = structured(&full)["parts"].as_array().unwrap().clone();
+    assert!(
+        !parts
+            .iter()
+            .any(|p| p["pieces"].as_array().unwrap().contains(&json!(first))),
+        "nothing under the bridge piece"
+    );
 
     let bad = call(&client, "set_benchwork", json!({"max_module_width": 5000})).await;
     assert_eq!(bad.is_error, Some(true));

@@ -412,6 +412,66 @@ fn benchwork_follows_the_track() {
 }
 
 #[test]
+fn bridge_pieces_get_no_benchwork_and_widths_are_set() {
+    let mut doc = Document::new();
+    let mut last = add(&mut doc, "marklin-k", "2200", None);
+    let first = last.id;
+    for _ in 0..5 {
+        last = add(&mut doc, "marklin-k", "2200", end(last.id, 1));
+    }
+    let bridge = doc.layout().pieces[2].id.0;
+    doc.set_benchwork(BenchworkChanges {
+        enabled: Some(true),
+        style: Some(railcraft_core::BenchStyle::OpenGrid),
+        roadbed_width: Some(60.0),
+        trackbed_width: Some(45.0),
+        ..Default::default()
+    })
+    .unwrap();
+    let under = |doc: &Document, id: u64| {
+        doc.benchwork()
+            .parts
+            .iter()
+            .filter(|p| p.pieces.iter().any(|x| x.0 == id))
+            .count()
+    };
+    assert!(under(&doc, bridge) > 0);
+    for p in doc.benchwork_view(true).parts.unwrap() {
+        match p.kind {
+            railcraft_core::BenchPartKind::Riser => {
+                assert!((p.width - 60.0).abs() < 0.01, "riser {}", p.width)
+            }
+            railcraft_core::BenchPartKind::Trackbed => {
+                assert!((p.width - 45.0).abs() < 0.01, "cork {}", p.width)
+            }
+            _ => {}
+        }
+    }
+
+    doc.set_track_support(&[bridge], TrackSupport::None).unwrap();
+    assert_eq!(under(&doc, bridge), 0, "nothing under the bridge piece");
+    assert!(under(&doc, first) > 0, "the rest is still carried");
+    assert_eq!(doc.piece_view(bridge).unwrap().support, TrackSupport::None);
+    assert!(matches!(
+        doc.set_benchwork(BenchworkChanges {
+            roadbed_width: Some(3.0),
+            ..Default::default()
+        }),
+        Err(OpError::InvalidSetting(_))
+    ));
+
+    // Saved and loaded with the layout.
+    let path = std::env::temp_dir().join(format!("railcraft-bridge-{}.railcraft", std::process::id()));
+    doc.save(Some(&path)).unwrap();
+    let mut other = Document::new();
+    other.open(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    assert_eq!(other.piece_view(bridge).unwrap().support, TrackSupport::None);
+    assert_eq!(other.layout().benchwork.roadbed_width, Some(60.0));
+    assert_eq!(under(&other, bridge), 0);
+}
+
+#[test]
 fn benchwork_gets_its_own_layers_and_trackbed() {
     let mut doc = Document::new();
     // K track gets cork underlay by default; C track has its own bed.

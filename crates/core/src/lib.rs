@@ -21,6 +21,6 @@ pub use geometry::{Connector, PieceGeometry, Pose, Segment, Slips, TrackPath};
 pub use heights::{HeightConflict, HeightReport};
 pub use layout::{
     Block, BlockId, Color, HeightRules, Layer, LayerId, LayerKind, Layout, PieceId, PlacedPiece, Shape,
-    ShapeId, ShapeKind,
+    ShapeId, ShapeKind, TrackSupport,
 };
 pub use snap::{SnapCandidate, attach_piece, find_snap, flip_piece, joined_to, pose_for_connection};

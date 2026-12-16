@@ -674,6 +674,15 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+        // A straight on a bridge (no benchwork under it), narrower roadbed.
+        let bridge = doc.layout().pieces[2].id.0;
+        doc.set_track_support(&[bridge], railcraft_document::TrackSupport::None)
+            .unwrap();
+        doc.set_benchwork(BenchworkChanges {
+            roadbed_width: Some(60.0),
+            ..Default::default()
+        })
+        .unwrap();
         let scene = doc.model(&[], true);
         assert!(scene.triangle_count() > 1000);
         // RAILCRAFT_PREVIEW_GROUPS=roadbed,risers limits what is drawn.
