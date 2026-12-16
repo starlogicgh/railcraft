@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const DESIGN_EXTENSION: &str = "railcraft";
-pub const DESIGN_FORMAT_VERSION: u32 = 1;
+/// 1: track pieces only. 2: layers, blocks, shapes and heights.
+/// Older versions load: missing parts get defaults (see `Layout::normalize`).
+pub const DESIGN_FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -39,13 +41,14 @@ impl DesignFile {
     }
 
     pub fn from_json(s: &str) -> Result<Self, FileError> {
-        let file: DesignFile = serde_json::from_str(s)?;
+        let mut file: DesignFile = serde_json::from_str(s)?;
         if file.format_version > DESIGN_FORMAT_VERSION {
             return Err(FileError::TooNew {
                 found: file.format_version,
                 supported: DESIGN_FORMAT_VERSION,
             });
         }
+        file.layout.normalize();
         Ok(file)
     }
 
@@ -74,6 +77,19 @@ mod tests {
         let file = DesignFile::new(layout);
         let loaded = DesignFile::from_json(&file.to_json().unwrap()).unwrap();
         assert_eq!(file, loaded);
+    }
+
+    #[test]
+    fn loads_version_1_files() {
+        let json = r#"{"format_version": 1, "layout": {"name": "v1", "pieces": [
+            {"id": 0, "article": "marklin-c/24188",
+             "geometry": {"kind": "straight", "length": 188.3},
+             "pose": {"pos": [0.0, 0.0], "heading": 0.0}}], "next_id": 1}}"#;
+        let file = DesignFile::from_json(json).unwrap();
+        let layout = &file.layout;
+        assert_eq!(layout.pieces.len(), 1);
+        assert_eq!(layout.pieces[0].layer, layout.default_track_layer());
+        assert_eq!(layout.pieces[0].height, None);
     }
 
     #[test]

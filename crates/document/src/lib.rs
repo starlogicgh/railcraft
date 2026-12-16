@@ -1,0 +1,1005 @@
+//! The open layout document and every operation on it.
+//!
+//! The GUI and the MCP server are both thin front ends over [`Document`]:
+//! operations take explicit ids, return serializable views and fail with
+//! errors that say how to recover. Angles in this API are in degrees,
+//! counter-clockwise; positions in millimetres with y up.
+
+mod views;
+
+pub use views::*;
+
+use railcraft_catalog::{CatalogPiece, Category, TrackSystem, builtin_systems};
+use railcraft_core::{
+    BlockId, Color, HeightConflict, HeightReport, LayerId, LayerKind, Layout, PieceGeometry, PieceId,
+    PlacedPiece, Pose, Segment, ShapeId, Slips, attach_piece, flip_piece, heights, joined_to,
+    snap::free_connectors,
+};
+use railcraft_fileformat::{DesignFile, FileError};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// The document shared between the GUI and the MCP server.
+pub type SharedDocument = Arc<Mutex<Document>>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum OpError {
+    #[error("unknown track system '{0}'; list_track_systems shows the available systems")]
+    UnknownSystem(String),
+    #[error("track system '{system}' has no article '{article}'; list_pieces shows its pieces")]
+    UnknownArticle { system: String, article: String },
+    #[error("unknown category '{0}'; use straight, curve, turnout or crossing")]
+    UnknownCategory(String),
+    #[error("no piece with id {0} on the layout; get_layout lists the pieces")]
+    UnknownPiece(u64),
+    #[error("no layer with id {0}; get_layout lists the layers")]
+    UnknownLayer(u64),
+    #[error("no block with id {0}; get_layout lists the blocks")]
+    UnknownBlock(u64),
+    #[error("no shape with id {0}; get_layout lists the shapes")]
+    UnknownShape(u64),
+    #[error("piece {piece} has no connector {connector} (it has {count})")]
+    UnknownConnector {
+        piece: u64,
+        connector: usize,
+        count: usize,
+    },
+    #[error("article {article} has no connector {connector} (it has {count})")]
+    UnknownNewConnector {
+        article: String,
+        connector: usize,
+        count: usize,
+    },
+    #[error(
+        "connector {connector} of piece {piece} is already joined to piece {other}; pick an open end from get_layout"
+    )]
+    ConnectorInUse {
+        piece: u64,
+        connector: usize,
+        other: u64,
+    },
+    #[error("give either attach_to (an open end) or position, not both")]
+    AmbiguousPlacement,
+    #[error("the layout already has pieces: give attach_to (an open end from get_layout) or position")]
+    NeedPlacement,
+    #[error("layer '{0}' is locked; unlock it with update_layer first")]
+    LayerLocked(String),
+    #[error("layer '{name}' is a {kind} layer; {needed}")]
+    WrongLayerKind {
+        name: String,
+        kind: &'static str,
+        needed: &'static str,
+    },
+    #[error("a layout needs at least one track layer")]
+    LastTrackLayer,
+    #[error(
+        "layer '{name}' still holds {items} item(s); give move_to (another layer of the same kind) or delete them first"
+    )]
+    LayerNotEmpty { name: String, items: usize },
+    #[error("invalid colour '{0}'; use \"#rrggbb\"")]
+    InvalidColor(String),
+    #[error("no pieces given")]
+    NoPieces,
+    #[error("invalid shape: {0}")]
+    InvalidShape(String),
+    #[error("the layout has never been saved: give a path")]
+    NoPath,
+    #[error(transparent)]
+    File(#[from] FileError),
+}
+
+pub struct Document {
+    systems: Vec<TrackSystem>,
+    layout: Layout,
+    path: Option<PathBuf>,
+    dirty: bool,
+    revision: u64,
+    report: HeightReport,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn parse_color(s: &str) -> Result<Color, OpError> {
+    Color::from_hex(s).ok_or_else(|| OpError::InvalidColor(s.to_owned()))
+}
+
+fn kind_name(k: LayerKind) -> &'static str {
+    match k {
+        LayerKind::Below => "below-track",
+        LayerKind::Track => "track",
+        LayerKind::Above => "above-track",
+    }
+}
+
+impl Document {
+    pub fn new() -> Self {
+        Self::with_layout(Layout::new("Untitled"))
+    }
+
+    fn with_layout(layout: Layout) -> Self {
+        let report = heights::solve(&layout);
+        Self {
+            systems: builtin_systems(),
+            layout,
+            path: None,
+            dirty: false,
+            revision: 0,
+            report,
+        }
+    }
+
+    pub fn shared(self) -> SharedDocument {
+        Arc::new(Mutex::new(self))
+    }
+
+    /// Increases with every change, so front ends can tell when to redraw.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub fn systems(&self) -> &[TrackSystem] {
+        &self.systems
+    }
+
+    /// Heights and height conflicts, kept up to date with every change.
+    pub fn heights(&self) -> &HeightReport {
+        &self.report
+    }
+
+    /// File the layout was last saved to or opened from.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.dirty
+    }
+
+    fn changed(&mut self) {
+        self.dirty = true;
+        self.touched();
+    }
+
+    /// Something visible changed (not necessarily the file contents).
+    fn touched(&mut self) {
+        self.revision += 1;
+        self.report = heights::solve(&self.layout);
+    }
+
+    fn system(&self, id: &str) -> Result<&TrackSystem, OpError> {
+        self.systems
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| OpError::UnknownSystem(id.to_owned()))
+    }
+
+    fn catalog_piece(&self, system: &str, article: &str) -> Result<&CatalogPiece, OpError> {
+        self.system(system)?
+            .piece(article)
+            .ok_or_else(|| OpError::UnknownArticle {
+                system: system.to_owned(),
+                article: article.to_owned(),
+            })
+    }
+
+    fn placed(&self, id: u64) -> Result<&PlacedPiece, OpError> {
+        self.layout.piece(PieceId(id)).ok_or(OpError::UnknownPiece(id))
+    }
+
+    /// The piece, if it exists and its layer is not locked.
+    fn editable_piece(&self, id: u64) -> Result<&PlacedPiece, OpError> {
+        let p = self.placed(id)?;
+        self.check_unlocked(p.layer)?;
+        Ok(p)
+    }
+
+    fn layer_ref(&self, id: u64) -> Result<&railcraft_core::Layer, OpError> {
+        self.layout.layer(LayerId(id)).ok_or(OpError::UnknownLayer(id))
+    }
+
+    fn check_unlocked(&self, layer: LayerId) -> Result<(), OpError> {
+        match self.layout.layer(layer) {
+            Some(l) if l.locked => Err(OpError::LayerLocked(l.name.clone())),
+            _ => Ok(()),
+        }
+    }
+
+    /// A track layer to put new pieces on: `layer` if given, else the first track layer.
+    fn track_layer(&self, layer: Option<u64>) -> Result<LayerId, OpError> {
+        let id = match layer {
+            Some(id) => {
+                let l = self.layer_ref(id)?;
+                if !l.kind.holds_track() {
+                    return Err(OpError::WrongLayerKind {
+                        name: l.name.clone(),
+                        kind: kind_name(l.kind),
+                        needed: "track pieces go on a track layer",
+                    });
+                }
+                l.id
+            }
+            None => self.layout.default_track_layer(),
+        };
+        self.check_unlocked(id)?;
+        Ok(id)
+    }
+
+    /// A drawing layer for shapes: `layer` if given, else the first below-track layer.
+    fn drawing_layer(&self, layer: Option<u64>) -> Result<LayerId, OpError> {
+        let id = match layer {
+            Some(id) => {
+                let l = self.layer_ref(id)?;
+                if l.kind.holds_track() {
+                    return Err(OpError::WrongLayerKind {
+                        name: l.name.clone(),
+                        kind: kind_name(l.kind),
+                        needed: "shapes go on a below- or above-track layer",
+                    });
+                }
+                l.id
+            }
+            None => match self.layout.layers.iter().find(|l| !l.kind.holds_track()) {
+                Some(l) => l.id,
+                None => {
+                    return Err(OpError::WrongLayerKind {
+                        name: "(none)".into(),
+                        kind: "missing",
+                        needed: "create a below- or above-track layer first",
+                    });
+                }
+            },
+        };
+        self.check_unlocked(id)?;
+        Ok(id)
+    }
+
+    // --- Catalog ---------------------------------------------------------------
+
+    pub fn list_track_systems(&self) -> Vec<SystemInfo> {
+        self.systems
+            .iter()
+            .map(|s| SystemInfo {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                manufacturer: s.manufacturer.clone(),
+                gauge_mm: s.gauge,
+                piece_count: s.pieces.len(),
+            })
+            .collect()
+    }
+
+    pub fn list_pieces(&self, system: &str, category: Option<&str>) -> Result<Vec<PieceInfo>, OpError> {
+        let filter = category.map(parse_category).transpose()?;
+        Ok(self
+            .system(system)?
+            .pieces
+            .iter()
+            .filter(|p| filter.is_none_or(|c| p.category == c))
+            .map(|p| PieceInfo {
+                article: p.article.clone(),
+                name: p.name.clone(),
+                category: category_id(p.category).to_owned(),
+                shape: describe_shape(&p.geometry),
+                connector_count: p.geometry.connectors().len(),
+                note: p.note.clone(),
+            })
+            .collect())
+    }
+
+    // --- Reading the layout ------------------------------------------------------
+
+    pub fn layout_view(&self) -> LayoutView {
+        let l = &self.layout;
+        LayoutView {
+            name: l.name.clone(),
+            path: self.path.as_ref().map(|p| p.display().to_string()),
+            unsaved_changes: self.dirty,
+            layers: l.draw_order().into_iter().map(|x| self.layer_view(x)).collect(),
+            blocks: l.blocks.iter().map(|b| self.block_view(b.id)).collect(),
+            pieces: l.pieces.iter().map(|p| self.view(p)).collect(),
+            open_ends: free_connectors(l)
+                .into_iter()
+                .map(|(id, connector, c)| OpenEnd {
+                    piece: id.0,
+                    connector,
+                    x: round(c.pos.x),
+                    y: round(c.pos.y),
+                    z: round(self.connector_height(id, connector)),
+                    heading_deg: round(c.heading.to_degrees()),
+                })
+                .collect(),
+            shapes: l.shapes.iter().map(shape_view).collect(),
+            height_rules: HeightRulesView {
+                max_grade_percent: l.height_rules.max_grade_percent,
+                min_clearance_mm: l.height_rules.min_clearance,
+            },
+            conflicts: self.report.conflicts.iter().map(conflict_view).collect(),
+        }
+    }
+
+    pub fn piece_view(&self, id: u64) -> Result<PieceView, OpError> {
+        Ok(self.view(self.placed(id)?))
+    }
+
+    fn connector_height(&self, id: PieceId, connector: usize) -> f64 {
+        self.report
+            .connector_heights
+            .get(&id)
+            .and_then(|h| h.get(connector))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    fn view(&self, p: &PlacedPiece) -> PieceView {
+        let (system, article) = p.article.split_once('/').unwrap_or(("", p.article.as_str()));
+        let name = self
+            .catalog_piece(system, article)
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        PieceView {
+            id: p.id.0,
+            system: system.to_owned(),
+            article: article.to_owned(),
+            name,
+            x: round(p.pose.pos.x),
+            y: round(p.pose.pos.y),
+            rotation_deg: round(p.pose.heading.to_degrees()),
+            layer: p.layer.0,
+            block: p.block.map(|b| b.0),
+            height_mm: p.height,
+            grade_percent: round(self.report.grades.get(&p.id).copied().unwrap_or(0.0)),
+            connectors: p
+                .world_connectors()
+                .iter()
+                .enumerate()
+                .map(|(index, c)| ConnectorView {
+                    index,
+                    x: round(c.pos.x),
+                    y: round(c.pos.y),
+                    z: round(self.connector_height(p.id, index)),
+                    heading_deg: round(c.heading.to_degrees()),
+                    joined_to: joined_to(&self.layout, p.id, index).map(|(id, connector)| EndRef {
+                        piece: id.0,
+                        connector,
+                    }),
+                })
+                .collect(),
+        }
+    }
+
+    fn layer_view(&self, l: &railcraft_core::Layer) -> LayerView {
+        let items = if l.kind.holds_track() {
+            self.layout.pieces.iter().filter(|p| p.layer == l.id).count()
+        } else {
+            self.layout.shapes.iter().filter(|s| s.layer == l.id).count()
+        };
+        LayerView {
+            id: l.id.0,
+            name: l.name.clone(),
+            kind: l.kind.into(),
+            color: l.color.hex(),
+            visible: l.visible,
+            locked: l.locked,
+            items,
+        }
+    }
+
+    pub fn block_view(&self, id: BlockId) -> BlockView {
+        let b = self.layout.block(id);
+        let pieces: Vec<&PlacedPiece> = self.layout.block_pieces(id).collect();
+        BlockView {
+            id: id.0,
+            name: b.map(|b| b.name.clone()).unwrap_or_default(),
+            color: b.map(|b| b.color.hex()).unwrap_or_default(),
+            pieces: pieces.iter().map(|p| p.id.0).collect(),
+            length_mm: round(pieces.iter().map(|p| p.main_length()).sum()),
+        }
+    }
+
+    /// How many of each article the layout uses.
+    pub fn parts_list(&self) -> Vec<PartLine> {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for p in &self.layout.pieces {
+            *counts.entry(p.article.as_str()).or_default() += 1;
+        }
+        counts
+            .into_iter()
+            .map(|(key, count)| {
+                let (system, article) = key.split_once('/').unwrap_or(("", key));
+                PartLine {
+                    system: system.to_owned(),
+                    article: article.to_owned(),
+                    name: self
+                        .catalog_piece(system, article)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_default(),
+                    count,
+                }
+            })
+            .collect()
+    }
+
+    // --- Track ---------------------------------------------------------------------
+
+    /// Add a catalog piece. Either join its connector `attach_by` (default 0)
+    /// to the open end `attach_to`, or put it at `position`. On an empty
+    /// layout with neither, it goes at the origin. The piece goes on `layer`
+    /// (default: the first track layer).
+    pub fn add_piece(
+        &mut self,
+        system: &str,
+        article: &str,
+        attach_to: Option<EndRef>,
+        attach_by: Option<usize>,
+        position: Option<Placement>,
+        layer: Option<u64>,
+    ) -> Result<PieceView, OpError> {
+        let piece = self.catalog_piece(system, article)?.clone();
+        let layer = self.track_layer(layer)?;
+        let key = format!("{system}/{article}");
+        let by = attach_by.unwrap_or(0);
+        let count = piece.geometry.connectors().len();
+        if by >= count {
+            return Err(OpError::UnknownNewConnector {
+                article: article.to_owned(),
+                connector: by,
+                count,
+            });
+        }
+
+        let id = match (attach_to, position) {
+            (Some(_), Some(_)) => return Err(OpError::AmbiguousPlacement),
+            (Some(end), None) => {
+                let target = self.placed(end.piece)?;
+                let target_count = target.geometry.connectors().len();
+                if end.connector >= target_count {
+                    return Err(OpError::UnknownConnector {
+                        piece: end.piece,
+                        connector: end.connector,
+                        count: target_count,
+                    });
+                }
+                if let Some((other, _)) = joined_to(&self.layout, PieceId(end.piece), end.connector) {
+                    return Err(OpError::ConnectorInUse {
+                        piece: end.piece,
+                        connector: end.connector,
+                        other: other.0,
+                    });
+                }
+                let id = attach_piece(
+                    &mut self.layout,
+                    key,
+                    piece.geometry,
+                    by,
+                    (PieceId(end.piece), end.connector),
+                )
+                .expect("checked: the end is open and the connector exists");
+                self.layout.piece_mut(id).expect("just added").layer = layer;
+                id
+            }
+            (None, placement) => {
+                if placement.is_none() && !self.layout.pieces.is_empty() {
+                    return Err(OpError::NeedPlacement);
+                }
+                let at = placement.unwrap_or(Placement {
+                    x: 0.0,
+                    y: 0.0,
+                    rotation_deg: 0.0,
+                });
+                // Put connector `by` at the given point, the piece running
+                // away from it in the given direction. The target is the
+                // (imaginary) neighbour's connector, facing the same way.
+                let local = piece.geometry.connectors()[by];
+                let target = Pose::new(at.x, at.y, at.rotation_deg.to_radians());
+                let pose = railcraft_core::pose_for_connection(local, target);
+                self.layout.add_piece_on(layer, key, piece.geometry, pose)
+            }
+        };
+        self.changed();
+        self.piece_view(id.0)
+    }
+
+    /// Delete pieces. Returns the ends of remaining pieces that became open.
+    pub fn delete_pieces(&mut self, ids: &[u64]) -> Result<DeleteResult, OpError> {
+        if ids.is_empty() {
+            return Err(OpError::NoPieces);
+        }
+        for &id in ids {
+            self.editable_piece(id)?;
+        }
+        let mut freed = Vec::new();
+        for &id in ids {
+            let count = self.placed(id)?.geometry.connectors().len();
+            for c in 0..count {
+                if let Some((other, oc)) = joined_to(&self.layout, PieceId(id), c)
+                    && !ids.contains(&other.0)
+                {
+                    let end = EndRef {
+                        piece: other.0,
+                        connector: oc,
+                    };
+                    if !freed.contains(&end) {
+                        freed.push(end);
+                    }
+                }
+            }
+        }
+        for &id in ids {
+            self.layout.remove_piece(PieceId(id));
+        }
+        self.changed();
+        Ok(DeleteResult {
+            deleted: ids.to_vec(),
+            freed_ends: freed,
+        })
+    }
+
+    /// Lay a piece the other way round where it is (swaps a curve between
+    /// left and right; cycles a turnout through its ends).
+    pub fn flip_piece(&mut self, id: u64) -> Result<PieceView, OpError> {
+        self.editable_piece(id)?;
+        flip_piece(&mut self.layout, PieceId(id));
+        self.changed();
+        self.piece_view(id)
+    }
+
+    /// Hard-set the rail-top height of pieces (mm), or with `None` let it be
+    /// calculated from the surrounding track again.
+    pub fn set_piece_heights(&mut self, ids: &[u64], height: Option<f64>) -> Result<Vec<PieceView>, OpError> {
+        if ids.is_empty() {
+            return Err(OpError::NoPieces);
+        }
+        for &id in ids {
+            self.editable_piece(id)?;
+        }
+        for &id in ids {
+            self.layout.piece_mut(PieceId(id)).expect("checked").height = height;
+        }
+        self.changed();
+        ids.iter().map(|&id| self.piece_view(id)).collect()
+    }
+
+    pub fn set_height_rules(
+        &mut self,
+        max_grade_percent: Option<f64>,
+        min_clearance_mm: Option<f64>,
+    ) -> HeightRulesView {
+        let rules = &mut self.layout.height_rules;
+        if let Some(g) = max_grade_percent {
+            rules.max_grade_percent = g.max(0.0);
+        }
+        if let Some(c) = min_clearance_mm {
+            rules.min_clearance = c.max(0.0);
+        }
+        let view = HeightRulesView {
+            max_grade_percent: rules.max_grade_percent,
+            min_clearance_mm: rules.min_clearance,
+        };
+        self.changed();
+        view
+    }
+
+    // --- Layers ------------------------------------------------------------------
+
+    pub fn create_layer(
+        &mut self,
+        name: &str,
+        kind: LayerKindView,
+        color: Option<&str>,
+    ) -> Result<LayerView, OpError> {
+        let color = match color {
+            Some(c) => parse_color(c)?,
+            None => {
+                railcraft_core::layout::PALETTE
+                    [self.layout.layers.len() % railcraft_core::layout::PALETTE.len()]
+            }
+        };
+        let id = self.layout.add_layer(name, kind.into(), color);
+        self.changed();
+        Ok(self.layer_view(self.layout.layer(id).expect("just added")))
+    }
+
+    pub fn update_layer(&mut self, id: u64, changes: &LayerChanges) -> Result<LayerView, OpError> {
+        let color = changes.color.as_deref().map(parse_color).transpose()?;
+        let layer = self
+            .layout
+            .layer_mut(LayerId(id))
+            .ok_or(OpError::UnknownLayer(id))?;
+        if let Some(name) = &changes.name {
+            layer.name = name.clone();
+        }
+        if let Some(c) = color {
+            layer.color = c;
+        }
+        if let Some(v) = changes.visible {
+            layer.visible = v;
+        }
+        if let Some(l) = changes.locked {
+            layer.locked = l;
+        }
+        self.changed();
+        Ok(self.layer_view(self.layout.layer(LayerId(id)).expect("exists")))
+    }
+
+    /// Delete a layer. If it holds anything, `move_to` (a layer of the same
+    /// kind of content) receives it.
+    pub fn delete_layer(&mut self, id: u64, move_to: Option<u64>) -> Result<(), OpError> {
+        let layer = self.layer_ref(id)?.clone();
+        let track = layer.kind.holds_track();
+        if track && self.layout.layers.iter().filter(|l| l.kind.holds_track()).count() == 1 {
+            return Err(OpError::LastTrackLayer);
+        }
+        let items = self.layer_view(&layer).items;
+        if items > 0 {
+            let Some(target) = move_to else {
+                return Err(OpError::LayerNotEmpty {
+                    name: layer.name,
+                    items,
+                });
+            };
+            let t = self.layer_ref(target)?;
+            if t.id == layer.id || t.kind.holds_track() != track {
+                return Err(OpError::WrongLayerKind {
+                    name: t.name.clone(),
+                    kind: kind_name(t.kind),
+                    needed: "move_to must be another layer holding the same kind of content",
+                });
+            }
+            let t = t.id;
+            for p in self.layout.pieces.iter_mut().filter(|p| p.layer == layer.id) {
+                p.layer = t;
+            }
+            for s in self.layout.shapes.iter_mut().filter(|s| s.layer == layer.id) {
+                s.layer = t;
+            }
+        }
+        self.layout.layers.retain(|l| l.id != layer.id);
+        self.changed();
+        Ok(())
+    }
+
+    /// Move a layer up (towards drawing later, i.e. on top) or down within its kind.
+    pub fn move_layer(&mut self, id: u64, up: bool) -> Result<(), OpError> {
+        let layers = &mut self.layout.layers;
+        let i = layers
+            .iter()
+            .position(|l| l.id == LayerId(id))
+            .ok_or(OpError::UnknownLayer(id))?;
+        let kind = layers[i].kind;
+        let other = if up {
+            (i + 1..layers.len()).find(|&j| layers[j].kind == kind)
+        } else {
+            (0..i).rev().find(|&j| layers[j].kind == kind)
+        };
+        if let Some(j) = other {
+            layers.swap(i, j);
+            self.changed();
+        }
+        Ok(())
+    }
+
+    pub fn move_pieces_to_layer(&mut self, ids: &[u64], layer: u64) -> Result<(), OpError> {
+        let target = self.track_layer(Some(layer))?;
+        for &id in ids {
+            self.editable_piece(id)?;
+        }
+        for &id in ids {
+            self.layout.piece_mut(PieceId(id)).expect("checked").layer = target;
+        }
+        self.changed();
+        Ok(())
+    }
+
+    // --- Blocks --------------------------------------------------------------------
+
+    /// Create a block from pieces (moving them out of any other block).
+    pub fn create_block(
+        &mut self,
+        name: Option<&str>,
+        pieces: &[u64],
+        color: Option<&str>,
+    ) -> Result<BlockView, OpError> {
+        for &id in pieces {
+            self.editable_piece(id)?;
+        }
+        let color = match color {
+            Some(c) => parse_color(c)?,
+            None => self.layout.next_block_color(),
+        };
+        let name = match name {
+            Some(n) => n.to_owned(),
+            None => {
+                let mut n = self.layout.blocks.len() + 1;
+                while self.layout.blocks.iter().any(|b| b.name == format!("Block {n}")) {
+                    n += 1;
+                }
+                format!("Block {n}")
+            }
+        };
+        let id = self.layout.add_block(name, color);
+        for &p in pieces {
+            self.layout.piece_mut(PieceId(p)).expect("checked").block = Some(id);
+        }
+        self.changed();
+        Ok(self.block_view(id))
+    }
+
+    pub fn update_block(&mut self, id: u64, changes: &BlockChanges) -> Result<BlockView, OpError> {
+        let color = changes.color.as_deref().map(parse_color).transpose()?;
+        let block = self
+            .layout
+            .block_mut(BlockId(id))
+            .ok_or(OpError::UnknownBlock(id))?;
+        if let Some(name) = &changes.name {
+            block.name = name.clone();
+        }
+        if let Some(c) = color {
+            block.color = c;
+        }
+        self.changed();
+        Ok(self.block_view(BlockId(id)))
+    }
+
+    /// Delete a block; its pieces stay on the layout, outside any block.
+    pub fn delete_block(&mut self, id: u64) -> Result<(), OpError> {
+        let bid = BlockId(id);
+        self.layout.block(bid).ok_or(OpError::UnknownBlock(id))?;
+        for p in self.layout.pieces.iter_mut().filter(|p| p.block == Some(bid)) {
+            p.block = None;
+        }
+        self.layout.blocks.retain(|b| b.id != bid);
+        self.changed();
+        Ok(())
+    }
+
+    /// Put pieces in a block, or with `None` take them out of their block.
+    pub fn set_pieces_block(&mut self, ids: &[u64], block: Option<u64>) -> Result<(), OpError> {
+        if ids.is_empty() {
+            return Err(OpError::NoPieces);
+        }
+        if let Some(b) = block {
+            self.layout.block(BlockId(b)).ok_or(OpError::UnknownBlock(b))?;
+        }
+        for &id in ids {
+            self.editable_piece(id)?;
+        }
+        for &id in ids {
+            self.layout.piece_mut(PieceId(id)).expect("checked").block = block.map(BlockId);
+        }
+        self.changed();
+        Ok(())
+    }
+
+    // --- Shapes --------------------------------------------------------------------
+
+    pub fn add_shape(
+        &mut self,
+        layer: Option<u64>,
+        geometry: &ShapeGeometry,
+        style: &ShapeStyle,
+    ) -> Result<ShapeView, OpError> {
+        let layer = self.drawing_layer(layer)?;
+        let kind = geometry.to_kind().map_err(OpError::InvalidShape)?;
+        let layer_color = self
+            .layout
+            .layer(layer)
+            .map(|l| l.color)
+            .unwrap_or(Color::rgb(0, 0, 0));
+        let stroke = style
+            .stroke
+            .as_deref()
+            .map(parse_color)
+            .transpose()?
+            .unwrap_or(layer_color);
+        let fill = match style.fill.as_deref() {
+            None | Some("none") => None,
+            Some(c) => Some(parse_color(c)?),
+        };
+        let id = self.layout.add_shape(
+            layer,
+            kind,
+            stroke,
+            fill,
+            style.stroke_width.unwrap_or(3.0).max(0.0),
+        );
+        self.changed();
+        Ok(shape_view(self.layout.shape(id).expect("just added")))
+    }
+
+    pub fn update_shape(
+        &mut self,
+        id: u64,
+        geometry: Option<&ShapeGeometry>,
+        style: &ShapeStyle,
+        layer: Option<u64>,
+    ) -> Result<ShapeView, OpError> {
+        let sid = ShapeId(id);
+        let current = self.layout.shape(sid).ok_or(OpError::UnknownShape(id))?.layer;
+        self.check_unlocked(current)?;
+        let layer = layer.map(|l| self.drawing_layer(Some(l))).transpose()?;
+        let kind = geometry
+            .map(|g| g.to_kind().map_err(OpError::InvalidShape))
+            .transpose()?;
+        let stroke = style.stroke.as_deref().map(parse_color).transpose()?;
+        let fill = match style.fill.as_deref() {
+            None => None,
+            Some("none") => Some(None),
+            Some(c) => Some(Some(parse_color(c)?)),
+        };
+        let shape = self.layout.shape_mut(sid).expect("checked");
+        if let Some(k) = kind {
+            shape.kind = k;
+        }
+        if let Some(s) = stroke {
+            shape.stroke = s;
+        }
+        if let Some(f) = fill {
+            shape.fill = f;
+        }
+        if let Some(w) = style.stroke_width {
+            shape.stroke_width = w.max(0.0);
+        }
+        if let Some(l) = layer {
+            shape.layer = l;
+        }
+        self.changed();
+        Ok(shape_view(self.layout.shape(sid).expect("exists")))
+    }
+
+    pub fn delete_shapes(&mut self, ids: &[u64]) -> Result<(), OpError> {
+        for &id in ids {
+            let s = self.layout.shape(ShapeId(id)).ok_or(OpError::UnknownShape(id))?;
+            self.check_unlocked(s.layer)?;
+        }
+        self.layout.shapes.retain(|s| !ids.contains(&s.id.0));
+        self.changed();
+        Ok(())
+    }
+
+    // --- Layout and files ------------------------------------------------------------
+
+    pub fn new_layout(&mut self, name: &str) {
+        self.layout = Layout::new(name);
+        self.path = None;
+        self.dirty = false;
+        self.touched();
+    }
+
+    pub fn rename_layout(&mut self, name: &str) {
+        self.layout.name = name.to_owned();
+        self.changed();
+    }
+
+    /// Save to `path`, or to the file it was last saved to. Returns the path.
+    pub fn save(&mut self, path: Option<&Path>) -> Result<String, OpError> {
+        let path = path
+            .map(Path::to_path_buf)
+            .or_else(|| self.path.clone())
+            .ok_or(OpError::NoPath)?;
+        DesignFile::new(self.layout.clone()).save(&path)?;
+        self.path = Some(path.clone());
+        self.dirty = false;
+        self.revision += 1;
+        Ok(path.display().to_string())
+    }
+
+    pub fn open(&mut self, path: &Path) -> Result<LayoutView, OpError> {
+        let file = DesignFile::load(path)?;
+        self.layout = file.layout;
+        self.path = Some(path.to_path_buf());
+        self.dirty = false;
+        self.touched();
+        Ok(self.layout_view())
+    }
+}
+
+fn shape_view(s: &railcraft_core::Shape) -> ShapeView {
+    ShapeView {
+        id: s.id.0,
+        layer: s.layer.0,
+        geometry: ShapeGeometry::from_kind(&s.kind),
+        stroke: s.stroke.hex(),
+        fill: s.fill.map(|c| c.hex()),
+        stroke_width: s.stroke_width,
+    }
+}
+
+fn conflict_view(c: &HeightConflict) -> ConflictView {
+    let (kind, at) = match c {
+        HeightConflict::TooSteep { .. } => ("too_steep", None),
+        HeightConflict::Step { .. } => ("step", None),
+        HeightConflict::Clearance { at, .. } => ("clearance", Some(*at)),
+    };
+    ConflictView {
+        kind: kind.to_owned(),
+        pieces: c.pieces().iter().map(|p| p.0).collect(),
+        message: c.message(),
+        x: at.map(|p| round(p.x)),
+        y: at.map(|p| round(p.y)),
+    }
+}
+
+fn parse_category(s: &str) -> Result<Category, OpError> {
+    Category::ALL
+        .into_iter()
+        .find(|c| category_id(*c) == s.to_ascii_lowercase())
+        .ok_or_else(|| OpError::UnknownCategory(s.to_owned()))
+}
+
+fn category_id(c: Category) -> &'static str {
+    match c {
+        Category::Straight => "straight",
+        Category::Curve => "curve",
+        Category::Turnout => "turnout",
+        Category::Crossing => "crossing",
+    }
+}
+
+fn describe_segment(s: &Segment) -> String {
+    match *s {
+        Segment::Straight { length } => format!("straight {length} mm"),
+        Segment::Arc { radius, angle } => format!(
+            "arc R{radius} mm {}° {}",
+            round(angle.abs().to_degrees()),
+            if angle > 0.0 { "left" } else { "right" }
+        ),
+    }
+}
+
+/// The shape of a piece in words, including what its connectors are.
+pub fn describe_shape(g: &PieceGeometry) -> String {
+    match g {
+        PieceGeometry::Straight { length } => format!("straight {length} mm"),
+        PieceGeometry::Curve { radius, angle } => format!(
+            "curve R{radius} mm {}° {} (flip to turn the other way)",
+            round(angle.abs().to_degrees()),
+            if *angle > 0.0 { "left" } else { "right" }
+        ),
+        PieceGeometry::Turnout { routes } => {
+            let routes: Vec<String> = routes
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let segs: Vec<String> = r.iter().map(describe_segment).collect();
+                    format!("connector {} via {}", i + 1, segs.join(" + "))
+                })
+                .collect();
+            format!(
+                "turnout; connector 0 is the points, routes: {}",
+                routes.join("; ")
+            )
+        }
+        PieceGeometry::Crossing {
+            length_a,
+            length_b,
+            angle,
+            slips,
+        } => format!(
+            "{} {}°; legs {length_a} / {length_b} mm; connectors 0-1 leg A, 2-3 leg B",
+            match slips {
+                Slips::None => "crossing",
+                Slips::Single => "single slip",
+                Slips::Double => "double slip",
+            },
+            round(angle.to_degrees())
+        ),
+    }
+}
+
+/// Round to 0.01 so views stay readable.
+fn round(v: f64) -> f64 {
+    let r = (v * 100.0).round() / 100.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,89 @@
+//! What the user has selected in the GUI. Agents work with explicit ids
+//! instead, so this lives only in the app.
+
+use railcraft_core::{PieceId, ShapeId, snap::free_connectors};
+use railcraft_document::{Document, EndRef};
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Selection {
+    pub pieces: BTreeSet<u64>,
+    pub shapes: BTreeSet<u64>,
+    /// The open end a new piece from the library joins.
+    pub end: Option<EndRef>,
+}
+
+impl Selection {
+    pub fn is_empty(&self) -> bool {
+        self.pieces.is_empty() && self.shapes.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn piece(id: u64) -> Self {
+        Self {
+            pieces: [id].into(),
+            ..Default::default()
+        }
+    }
+
+    /// Select a piece and one of its open ends.
+    pub fn at_end(end: EndRef) -> Self {
+        Self {
+            pieces: [end.piece].into(),
+            shapes: BTreeSet::new(),
+            end: Some(end),
+        }
+    }
+
+    pub fn single_piece(&self) -> Option<u64> {
+        (self.pieces.len() == 1 && self.shapes.is_empty()).then(|| *self.pieces.first().expect("len 1"))
+    }
+
+    pub fn single_shape(&self) -> Option<u64> {
+        (self.shapes.len() == 1 && self.pieces.is_empty()).then(|| *self.shapes.first().expect("len 1"))
+    }
+
+    pub fn toggle_piece(&mut self, id: u64) {
+        if !self.pieces.remove(&id) {
+            self.pieces.insert(id);
+        }
+        self.end = None;
+    }
+
+    pub fn toggle_shape(&mut self, id: u64) {
+        if !self.shapes.remove(&id) {
+            self.shapes.insert(id);
+        }
+        self.end = None;
+    }
+
+    /// Drop anything that no longer exists (an agent may have deleted it),
+    /// and an end that is no longer open.
+    pub fn retain_existing(&mut self, doc: &Document) {
+        let layout = doc.layout();
+        self.pieces.retain(|&id| layout.piece(PieceId(id)).is_some());
+        self.shapes.retain(|&id| layout.shape(ShapeId(id)).is_some());
+        if let Some(end) = self.end
+            && !is_open(doc, end)
+        {
+            self.end = None;
+        }
+    }
+}
+
+pub fn is_open(doc: &Document, end: EndRef) -> bool {
+    free_connectors(doc.layout())
+        .iter()
+        .any(|&(id, c, _)| id.0 == end.piece && c == end.connector)
+}
+
+/// The first open end of a piece, skipping `except`.
+pub fn first_open_end(doc: &Document, piece: u64, except: Option<usize>) -> Option<EndRef> {
+    free_connectors(doc.layout())
+        .into_iter()
+        .find(|&(id, c, _)| id.0 == piece && Some(c) != except)
+        .map(|(_, connector, _)| EndRef { piece, connector })
+}

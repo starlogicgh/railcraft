@@ -8,9 +8,12 @@ RailCraft has a built-in MCP server. An AI agent must be able to do everything a
 human can: design layouts, and later run trains ("fetch those cars and take them
 to the freight yard").
 
-- Every operation lives in a UI-free crate (core, control, …) as a plain function
-  or command. The GUI and the MCP server are both thin front ends over the same
-  operations; never put behaviour only in the egui code.
+- Every operation lives in a UI-free crate as a plain function: layout editing in
+  `railcraft-document` (`Document`), later train control alongside it. The GUI
+  (`crates/app`) and the MCP server (`crates/mcp`) are both thin front ends over the
+  same operations; never put behaviour only in the egui code or only in a tool.
+- A new operation gets both a GUI control and an MCP tool, plus a test in
+  `crates/mcp/tests/protocol.rs` that drives it through the protocol.
 - Operations take explicit ids/arguments (not "the current selection") and return
   structured results and errors that an agent can act on.
 - Agent and human work on the same live document; changes from either side show

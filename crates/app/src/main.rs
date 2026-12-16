@@ -1,211 +1,925 @@
 mod canvas;
+mod icons;
+mod panels;
+mod selection;
+mod theme;
 
-use eframe::egui;
-use railcraft_catalog::{Category, TrackSystem, builtin_systems};
-use railcraft_core::{Layout, PieceId, attach_piece, flip_piece, snap::free_connectors};
+use canvas::{CanvasEvent, CanvasState, ColorMode, Tool};
+use eframe::egui::{self, Margin, RichText};
+use icons::Icon;
+use railcraft_core::{LayerId, glam::DVec2, snap::free_connectors};
+use railcraft_document::{Document, EndRef, ShapeStyle, SharedDocument};
+use railcraft_mcp::{DEFAULT_PORT, RailCraftServer, serve_http};
+use selection::{Selection, first_open_end};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RailCraft")
-            .with_inner_size([1280.0, 800.0]),
+            .with_inner_size([1440.0, 900.0]),
         ..Default::default()
     };
     eframe::run_native(
         "RailCraft",
         options,
-        Box::new(|_cc| Ok(Box::new(RailCraftApp::default()))),
+        Box::new(|cc| Ok(Box::new(RailCraftApp::new(cc)))),
     )
 }
 
-struct RailCraftApp {
-    systems: Vec<TrackSystem>,
-    /// Index into `systems` shown in the palette.
-    current_system: usize,
-    layout: Layout,
-    view: canvas::View,
-    selected: Option<PieceId>,
+#[derive(Debug, Clone)]
+enum McpStatus {
+    Starting,
+    Running(SocketAddr),
+    Failed(String),
+    Disabled,
 }
 
-impl Default for RailCraftApp {
-    fn default() -> Self {
-        Self {
-            systems: builtin_systems(),
-            current_system: 0,
-            layout: Layout::new("Untitled"),
-            view: canvas::View::default(),
-            selected: None,
+/// File actions run after the frame, outside the document lock, because
+/// the file dialog blocks and agents must not wait on it.
+enum FileAction {
+    Open,
+    Save,
+    SaveAs,
+}
+
+/// The panels of the right-hand dock. They come in two tab groups:
+/// Properties and Heights on top, Layers, Blocks and Parts below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    Properties,
+    Heights,
+    Layers,
+    Blocks,
+    Parts,
+}
+
+impl Pane {
+    pub const TOP: [Pane; 2] = [Pane::Properties, Pane::Heights];
+    pub const BOTTOM: [Pane; 3] = [Pane::Layers, Pane::Blocks, Pane::Parts];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Pane::Properties => "Properties",
+            Pane::Heights => "Heights",
+            Pane::Layers => "Layers",
+            Pane::Blocks => "Blocks",
+            Pane::Parts => "Parts",
         }
     }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Pane::Properties => Icon::Properties,
+            Pane::Heights => Icon::Heights,
+            Pane::Layers => Icon::Layers,
+            Pane::Blocks => Icon::Blocks,
+            Pane::Parts => Icon::Parts,
+        }
+    }
+
+    pub fn on_top(self) -> bool {
+        Self::TOP.contains(&self)
+    }
+}
+
+/// Which panels are open.
+pub struct Dock {
+    pub top: Option<Pane>,
+    pub bottom: Option<Pane>,
+    pub library: bool,
+    /// Tab hides every panel, for the most canvas.
+    pub hidden: bool,
+}
+
+impl Dock {
+    fn is_open(&self, pane: Pane) -> bool {
+        self.top == Some(pane) || self.bottom == Some(pane)
+    }
+
+    /// Open a panel in its group, or close it if it is showing.
+    fn toggle(&mut self, pane: Pane) {
+        self.hidden = false;
+        let slot = if pane.on_top() {
+            &mut self.top
+        } else {
+            &mut self.bottom
+        };
+        *slot = if *slot == Some(pane) { None } else { Some(pane) };
+    }
+
+    fn show(&mut self, pane: Pane) {
+        self.hidden = false;
+        if pane.on_top() {
+            self.top = Some(pane);
+        } else {
+            self.bottom = Some(pane);
+        }
+    }
+}
+
+/// A layer or block whose name is being edited in its list.
+pub enum Renaming {
+    Layer(u64, String),
+    Block(u64, String),
+}
+
+struct RailCraftApp {
+    /// Shared with the MCP server: agent edits appear here live.
+    doc: SharedDocument,
+    /// Index into the document's track systems shown in the library.
+    current_system: usize,
+    library_filter: String,
+    canvas: CanvasState,
+    sel: Selection,
+    dock: Dock,
+    /// Layer new track pieces go on (None: the first track layer).
+    active_track: Option<u64>,
+    /// Layer new shapes go on (None: the first drawing layer).
+    active_drawing: Option<u64>,
+    /// Layer highlighted in the Layers panel (target of its buttons).
+    layer_sel: Option<u64>,
+    renaming: Option<Renaming>,
+    /// Size of the canvas last frame, for Fit.
+    canvas_size: Option<egui::Vec2>,
+    mcp: Arc<Mutex<McpStatus>>,
+    /// Last error or notice, shown in the status bar.
+    message: Option<String>,
+    pending: Option<FileAction>,
 }
 
 impl RailCraftApp {
-    fn system(&self) -> &TrackSystem {
-        &self.systems[self.current_system]
-    }
-
-    /// Attach a catalog piece to the selected piece's open end, or to the
-    /// most recently added open end if the selection has none.
-    fn append_piece(&mut self, article: &str) {
-        let Some(piece) = self.system().piece(article).cloned() else {
-            return;
-        };
-        let selected_is_open = self
-            .selected
-            .is_some_and(|sel| free_connectors(&self.layout).iter().any(|(id, _, _)| *id == sel));
-        let target = self.selected.filter(|_| selected_is_open).map(|id| (id, None));
-        let key = self.system().qualified(&piece);
-        self.selected = Some(attach_piece(&mut self.layout, key, piece.geometry, target));
-    }
-
-    fn flip_selected(&mut self) {
-        if let Some(id) = self.selected {
-            flip_piece(&mut self.layout, id);
-        }
-    }
-
-    fn delete_selected(&mut self) {
-        if let Some(id) = self.selected.take() {
-            self.layout.remove_piece(id);
-        }
-    }
-
-    /// "Märklin C 24611 · Turnout left" for a layout article key.
-    fn describe(&self, key: &str) -> String {
-        let (system_id, article) = key.split_once('/').unwrap_or(("", key));
-        match self.systems.iter().find(|s| s.id == system_id) {
-            Some(sys) => match sys.piece(article) {
-                Some(p) => format!("{} {} · {}", sys.name, p.article, p.name),
-                None => format!("{} {}", sys.name, article),
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply(&cc.egui_ctx);
+        let doc = Document::new().shared();
+        let mcp = Arc::new(Mutex::new(McpStatus::Starting));
+        start_mcp_server(doc.clone(), cc.egui_ctx.clone(), mcp.clone());
+        Self {
+            doc,
+            current_system: 0,
+            library_filter: String::new(),
+            canvas: CanvasState::default(),
+            sel: Selection::default(),
+            dock: Dock {
+                top: Some(Pane::Properties),
+                bottom: Some(Pane::Layers),
+                library: true,
+                hidden: false,
             },
-            None => key.to_owned(),
+            active_track: None,
+            active_drawing: None,
+            layer_sel: None,
+            renaming: None,
+            canvas_size: None,
+            mcp,
+            message: None,
+            pending: None,
         }
     }
 
-    fn palette(&mut self, ui: &mut egui::Ui) {
-        let mut current = self.current_system;
-        egui::ComboBox::from_id_salt("track_system")
-            .selected_text(&self.system().name)
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                for (i, sys) in self.systems.iter().enumerate() {
-                    ui.selectable_value(&mut current, i, &sys.name);
+    /// Show the result of an operation: clear the message or show the error.
+    fn report<T>(&mut self, result: Result<T, railcraft_document::OpError>) -> Option<T> {
+        match result {
+            Ok(v) => {
+                self.message = None;
+                Some(v)
+            }
+            Err(e) => {
+                self.message = Some(e.to_string());
+                None
+            }
+        }
+    }
+
+    /// Where the next piece from the library goes: the selected end, else
+    /// an open end of the selected piece, else the last open end.
+    fn attach_target(&self, doc: &Document) -> Option<EndRef> {
+        if let Some(end) = self.sel.end {
+            return Some(end);
+        }
+        if let Some(piece) = self.sel.single_piece()
+            && let Some(end) = first_open_end(doc, piece, None)
+        {
+            return Some(end);
+        }
+        free_connectors(doc.layout())
+            .last()
+            .map(|&(id, connector, _)| EndRef {
+                piece: id.0,
+                connector,
+            })
+    }
+
+    /// Add a catalog piece at the attach target and select its far end,
+    /// so clicking more pieces keeps extending the track.
+    fn append_piece(&mut self, doc: &mut Document, article: &str) {
+        let system = doc.systems()[self.current_system].id.clone();
+        let target = self.attach_target(doc);
+        let result = doc.add_piece(&system, article, target, None, None, self.active_track);
+        if let Some(piece) = self.report(result) {
+            self.sel = match first_open_end(doc, piece.id, None) {
+                Some(end) => Selection::at_end(end),
+                None => Selection::piece(piece.id),
+            };
+        }
+    }
+
+    /// Delete the selection, then select the end it freed, so pressing
+    /// Delete again keeps removing track piece by piece.
+    fn delete_selected(&mut self, doc: &mut Document) {
+        let pieces: Vec<u64> = self.sel.pieces.iter().copied().collect();
+        let shapes: Vec<u64> = self.sel.shapes.iter().copied().collect();
+        let mut next = None;
+        if !pieces.is_empty() {
+            let result = doc.delete_pieces(&pieces);
+            match self.report(result) {
+                Some(r) => next = r.freed_ends.first().copied(),
+                None => return,
+            }
+        }
+        if !shapes.is_empty() {
+            let result = doc.delete_shapes(&shapes);
+            if self.report(result).is_none() {
+                return;
+            }
+        }
+        self.sel = next.map(Selection::at_end).unwrap_or_default();
+    }
+
+    fn flip_selected(&mut self, doc: &mut Document) {
+        if let Some(id) = self.sel.single_piece() {
+            let result = doc.flip_piece(id);
+            self.report(result);
+            self.sel.end = first_open_end(doc, id, None);
+        }
+    }
+
+    fn block_from_selection(&mut self, doc: &mut Document) {
+        let pieces: Vec<u64> = self.sel.pieces.iter().copied().collect();
+        if pieces.is_empty() {
+            return;
+        }
+        let result = doc.create_block(None, &pieces, None);
+        if self.report(result).is_some() {
+            if self.canvas.color_mode == ColorMode::Layer {
+                self.canvas.color_mode = ColorMode::Block;
+            }
+            self.dock.show(Pane::Blocks);
+        }
+    }
+
+    fn select_all(&mut self, doc: &Document) {
+        let l = doc.layout();
+        self.sel = Selection {
+            pieces: l
+                .pieces
+                .iter()
+                .filter(|p| l.is_editable(p.layer))
+                .map(|p| p.id.0)
+                .collect(),
+            shapes: l
+                .shapes
+                .iter()
+                .filter(|s| l.is_editable(s.layer))
+                .map(|s| s.id.0)
+                .collect(),
+            end: None,
+        };
+    }
+
+    fn new_layout(&mut self, doc: &mut Document) {
+        doc.new_layout("Untitled");
+        self.sel.clear();
+        self.canvas.view = canvas::View::default();
+    }
+
+    fn apply_canvas_event(&mut self, doc: &mut Document, event: CanvasEvent) {
+        match event {
+            CanvasEvent::SelectPiece { id, at, additive } => {
+                if additive {
+                    self.sel.toggle_piece(id);
+                } else {
+                    // Selecting a piece also picks its open end nearest the
+                    // click, so the next library piece goes on that side.
+                    self.sel = Selection::piece(id);
+                    self.sel.end = nearest_open_end(doc, id, at);
+                }
+            }
+            CanvasEvent::SelectEnd(end) => self.sel = Selection::at_end(end),
+            CanvasEvent::SelectShape { id, additive } => {
+                if additive {
+                    self.sel.toggle_shape(id);
+                } else {
+                    self.sel = Selection {
+                        shapes: [id].into(),
+                        ..Default::default()
+                    };
+                }
+            }
+            CanvasEvent::SelectBox {
+                pieces,
+                shapes,
+                additive,
+            } => {
+                if !additive {
+                    self.sel.clear();
+                }
+                self.sel.pieces.extend(pieces);
+                self.sel.shapes.extend(shapes);
+                self.sel.end = None;
+            }
+            CanvasEvent::ClearSelection => self.sel.clear(),
+            CanvasEvent::AddShape(geometry) => {
+                let result = doc.add_shape(self.active_drawing, &geometry, &ShapeStyle::default());
+                if let Some(shape) = self.report(result) {
+                    self.sel = Selection {
+                        shapes: [shape.id].into(),
+                        ..Default::default()
+                    };
+                    // A label needs its text typed; go back to selecting.
+                    if self.canvas.tool == Tool::Text {
+                        self.canvas.set_tool(Tool::Select);
+                        self.dock.show(Pane::Properties);
+                    }
+                }
+            }
+        }
+    }
+
+    fn keyboard(&mut self, ui: &egui::Ui, doc: &mut Document) {
+        if ui.ctx().memory(|m| m.focused().is_some()) {
+            return;
+        }
+        let keys = ui.input(|i| {
+            let plain = |k| i.key_pressed(k) && i.modifiers.is_none();
+            let cmd = |k| i.key_pressed(k) && i.modifiers.command;
+            [
+                i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+                i.key_pressed(egui::Key::Escape),
+                plain(egui::Key::F),
+                cmd(egui::Key::S),
+                cmd(egui::Key::O),
+                cmd(egui::Key::A),
+                plain(egui::Key::B),
+                plain(egui::Key::H),
+                plain(egui::Key::N),
+                plain(egui::Key::Tab),
+                plain(egui::Key::V),
+                plain(egui::Key::R),
+                plain(egui::Key::P),
+                plain(egui::Key::L),
+                plain(egui::Key::T),
+            ]
+        });
+        let [
+            delete,
+            escape,
+            flip,
+            save,
+            open,
+            all,
+            block,
+            heights,
+            articles,
+            tab,
+            v,
+            r,
+            p,
+            l,
+            t,
+        ] = keys;
+        if delete {
+            self.delete_selected(doc);
+        }
+        if escape && !self.canvas.cancel_draft() {
+            if self.canvas.tool != Tool::Select {
+                self.canvas.set_tool(Tool::Select);
+            } else {
+                self.sel.clear();
+            }
+        }
+        if flip {
+            self.flip_selected(doc);
+        }
+        if save {
+            self.pending = Some(FileAction::Save);
+        }
+        if open {
+            self.pending = Some(FileAction::Open);
+        }
+        if all {
+            self.select_all(doc);
+        }
+        if block {
+            self.block_from_selection(doc);
+        }
+        if heights {
+            self.canvas.show_heights = !self.canvas.show_heights;
+        }
+        if articles {
+            self.canvas.show_articles = !self.canvas.show_articles;
+        }
+        if tab {
+            self.dock.hidden = !self.dock.hidden;
+        }
+        for (pressed, tool) in [
+            (v, Tool::Select),
+            (r, Tool::Rect),
+            (p, Tool::Polygon),
+            (l, Tool::Polyline),
+            (t, Tool::Text),
+        ] {
+            if pressed {
+                self.canvas.set_tool(tool);
+            }
+        }
+    }
+
+    // --- Bars ---------------------------------------------------------------------------
+
+    /// Menus on the left, the file name in the middle, agent access on the right.
+    fn menu_bar(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("New").clicked() {
+                    self.new_layout(doc);
+                }
+                if ui.button("Open…            ⌘O").clicked() {
+                    self.pending = Some(FileAction::Open);
+                }
+                ui.separator();
+                if ui.button("Save              ⌘S").clicked() {
+                    self.pending = Some(FileAction::Save);
+                }
+                if ui.button("Save as…").clicked() {
+                    self.pending = Some(FileAction::SaveAs);
                 }
             });
-        self.current_system = current;
-
-        ui.label("Click a piece to attach it to the selected piece, or to the last open track end.");
-        ui.separator();
-
-        let mut clicked = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let system = &self.systems[self.current_system];
-            for category in Category::ALL {
-                let pieces: Vec<_> = system.pieces.iter().filter(|p| p.category == category).collect();
-                if pieces.is_empty() {
-                    continue;
+            ui.menu_button("Edit", |ui| {
+                let has_sel = !self.sel.is_empty();
+                if ui
+                    .add_enabled(has_sel, egui::Button::new("Delete            Del"))
+                    .clicked()
+                {
+                    self.delete_selected(doc);
                 }
-                egui::CollapsingHeader::new(category.label())
-                    .id_salt((system.id.as_str(), category.label()))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        for piece in pieces {
-                            let button = egui::Button::new(format!("{}  {}", piece.article, piece.name))
-                                .min_size(egui::vec2(ui.available_width(), 0.0));
-                            let mut response = ui.add(button);
-                            if let Some(note) = &piece.note {
-                                response = response.on_hover_text(note);
-                            }
-                            if response.clicked() {
-                                clicked = Some(piece.article.clone());
-                            }
-                        }
-                    });
+                let single = self.sel.single_piece().is_some();
+                if ui
+                    .add_enabled(single, egui::Button::new("Flip piece        F"))
+                    .clicked()
+                {
+                    self.flip_selected(doc);
+                }
+                let pieces = !self.sel.pieces.is_empty();
+                if ui
+                    .add_enabled(pieces, egui::Button::new("Make block        B"))
+                    .clicked()
+                {
+                    self.block_from_selection(doc);
+                }
+                ui.separator();
+                if ui.button("Select all       ⌘A").clicked() {
+                    self.select_all(doc);
+                }
+                if ui
+                    .add_enabled(has_sel, egui::Button::new("Deselect          Esc"))
+                    .clicked()
+                {
+                    self.sel.clear();
+                }
+            });
+            ui.menu_button("View", |ui| {
+                for mode in ColorMode::ALL {
+                    ui.radio_value(
+                        &mut self.canvas.color_mode,
+                        mode,
+                        format!("Colour by {}", mode.label()),
+                    );
+                }
+                ui.separator();
+                ui.checkbox(&mut self.canvas.show_heights, "Height labels        H");
+                ui.checkbox(&mut self.canvas.show_articles, "Article numbers      N");
+                ui.separator();
+                ui.checkbox(&mut self.dock.library, "Library");
+                for pane in Pane::TOP.into_iter().chain(Pane::BOTTOM) {
+                    let mut open = self.dock.is_open(pane);
+                    if ui.checkbox(&mut open, pane.title()).changed() {
+                        self.dock.toggle(pane);
+                    }
+                }
+                let mut hidden = self.dock.hidden;
+                if ui.checkbox(&mut hidden, "Hide panels          Tab").changed() {
+                    self.dock.hidden = hidden;
+                }
+                ui.separator();
+                if ui.button("Fit layout").clicked() {
+                    self.fit_view(ui, doc);
+                }
+                if ui.button("Reset view").clicked() {
+                    self.canvas.view = canvas::View::default();
+                }
+            });
+
+            let file = doc
+                .path()
+                .and_then(|p| p.file_name())
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_else(|| doc.layout().name.clone());
+            let dirty = if doc.has_unsaved_changes() { "  •" } else { "" };
+            let title = format!("{file}{dirty}");
+            let rect = ui.max_rect();
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                title,
+                egui::FontId::proportional(12.5),
+                theme::TEXT,
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.agent_chip(ui)
+            });
+        });
+    }
+
+    fn agent_chip(&self, ui: &mut egui::Ui) {
+        let status = self.mcp.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (color, text, tip) = match &status {
+            McpStatus::Starting => (
+                theme::WARN,
+                "Agent".to_owned(),
+                "Starting the MCP server…".to_owned(),
+            ),
+            McpStatus::Running(addr) => (
+                theme::OK,
+                format!("Agent :{}", addr.port()),
+                format!(
+                    "Agents can edit this layout over MCP at http://{addr}/mcp\n\
+                     claude mcp add --transport http railcraft http://{addr}/mcp"
+                ),
+            ),
+            McpStatus::Failed(e) => (
+                theme::ERROR,
+                "Agent".to_owned(),
+                format!("Agent access failed: {e}"),
+            ),
+            McpStatus::Disabled => (
+                theme::TEXT_WEAK,
+                "Agent off".to_owned(),
+                "RAILCRAFT_MCP_PORT=off".to_owned(),
+            ),
+        };
+        ui.label(RichText::new(text).color(theme::TEXT_WEAK))
+            .on_hover_text(tip);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 3.5, color);
+    }
+
+    /// Context options, like PhotoCraft's options bar: what the current tool
+    /// and selection allow on the left, view options on the right.
+    fn options_bar(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
+        ui.horizontal_centered(|ui| {
+            match self.canvas.tool {
+                Tool::Select => {
+                    let has_sel = !self.sel.is_empty();
+                    let single = self.sel.single_piece().is_some();
+                    let pieces = !self.sel.pieces.is_empty();
+                    if icons::labeled(
+                        ui,
+                        Icon::Flip,
+                        "Flip",
+                        single,
+                        "Lay the piece the other way round (F)",
+                    )
+                    .clicked()
+                    {
+                        self.flip_selected(doc);
+                    }
+                    if icons::labeled(
+                        ui,
+                        Icon::Trash,
+                        "Delete",
+                        has_sel,
+                        "Delete; the freed end is selected so you can keep deleting (Del)",
+                    )
+                    .clicked()
+                    {
+                        self.delete_selected(doc);
+                    }
+                    if icons::labeled(
+                        ui,
+                        Icon::Blocks,
+                        "Make block",
+                        pieces,
+                        "Make a block of the selected pieces (B)",
+                    )
+                    .clicked()
+                    {
+                        self.block_from_selection(doc);
+                    }
+                    ui.separator();
+                    let count = self.sel.pieces.len() + self.sel.shapes.len();
+                    let what = match (count, self.sel.end) {
+                        (0, _) => "Nothing selected".to_owned(),
+                        (1, Some(end)) => format!("Piece {} · end {} selected", end.piece, end.connector),
+                        (1, None) => "1 item selected".to_owned(),
+                        (n, _) => format!("{n} items selected"),
+                    };
+                    ui.label(RichText::new(what).color(theme::TEXT_WEAK));
+                }
+                tool => {
+                    ui.label(RichText::new(tool.label()).strong());
+                    ui.label(RichText::new(tool.hint()).color(theme::TEXT_WEAK));
+                }
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.toggle_value(&mut self.canvas.show_heights, "Heights")
+                    .on_hover_text("Show the rail height at every joint (H)");
+                ui.toggle_value(&mut self.canvas.show_articles, "Articles")
+                    .on_hover_text("Show each piece's article number (N)");
+                ui.label(RichText::new("Show").color(theme::TEXT_WEAK));
+                ui.separator();
+                for mode in ColorMode::ALL.into_iter().rev() {
+                    ui.selectable_value(&mut self.canvas.color_mode, mode, mode.label());
+                }
+                ui.label(RichText::new("Colour").color(theme::TEXT_WEAK));
+            });
+        });
+    }
+
+    /// The vertical tool strip at the far left.
+    fn tool_strip(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for tool in Tool::ALL {
+                let icon = match tool {
+                    Tool::Select => Icon::Select,
+                    Tool::Rect => Icon::Rect,
+                    Tool::Polygon => Icon::Polygon,
+                    Tool::Polyline => Icon::Line,
+                    Tool::Text => Icon::Text,
+                };
+                if icons::button(ui, icon, self.canvas.tool == tool, 30.0, tool.label()).clicked() {
+                    self.canvas.set_tool(tool);
+                }
+            }
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+            if icons::button(ui, Icon::Library, self.dock.library, 30.0, "Track library").clicked() {
+                self.dock.library = !self.dock.library;
             }
         });
-        if let Some(article) = clicked {
-            self.append_piece(&article);
+    }
+
+    /// The icon rail at the far right: one button per panel.
+    fn panel_rail(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (i, group) in [&Pane::TOP[..], &Pane::BOTTOM[..]].into_iter().enumerate() {
+                if i > 0 {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                }
+                for &pane in group {
+                    let open = !self.dock.hidden && self.dock.is_open(pane);
+                    if icons::button(ui, pane.icon(), open, 28.0, pane.title()).clicked() {
+                        if self.dock.hidden {
+                            self.dock.show(pane);
+                        } else {
+                            self.dock.toggle(pane);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn fit_view(&mut self, ui: &egui::Ui, doc: &Document) {
+        let l = doc.layout();
+        let points: Vec<DVec2> = l
+            .pieces
+            .iter()
+            .flat_map(|p| p.world_paths(50.0).into_iter().flatten())
+            .chain(l.shapes.iter().flat_map(|s| s.outline()))
+            .collect();
+        if points.is_empty() {
+            self.canvas.view = canvas::View::default();
+            return;
+        }
+        let min = points.iter().fold(DVec2::splat(f64::MAX), |a, &b| a.min(b));
+        let max = points.iter().fold(DVec2::splat(f64::MIN), |a, &b| a.max(b));
+        let size = (max - min).max(DVec2::splat(100.0));
+        let avail = self.canvas_size.unwrap_or_else(|| ui.ctx().content_rect().size());
+        let scale = (avail.x as f64 / size.x).min(avail.y as f64 / size.y) * 0.9;
+        self.canvas.view = canvas::View {
+            center: (min + max) / 2.0,
+            scale: (scale as f32).clamp(0.02, 20.0),
+        };
+    }
+
+    fn status_bar(&self, ui: &mut egui::Ui, doc: &Document) {
+        ui.horizontal_centered(|ui| {
+            let weak = |s: String| RichText::new(s).color(theme::TEXT_WEAK).size(11.5);
+            ui.label(weak(format!("{:.0}%", self.canvas.view.scale * 100.0)))
+                .on_hover_text("Zoom: screen points per 100 mm");
+            ui.separator();
+            match self.canvas.hover {
+                Some(p) => ui.label(weak(format!("x {:>7.1}   y {:>7.1} mm", p.x, p.y))),
+                None => ui.label(weak("x –   y –".into())),
+            };
+            if let Some(id) = self.canvas.hover_piece
+                && let Ok(p) = doc.piece_view(id)
+            {
+                ui.separator();
+                let z: Vec<String> = p.connectors.iter().map(|c| format!("{:.0}", c.z)).collect();
+                ui.label(weak(format!(
+                    "#{} {} · z {} mm · {:.1}%",
+                    p.id,
+                    p.article,
+                    z.join("/"),
+                    p.grade_percent
+                )));
+            }
+            ui.separator();
+            let l = doc.layout();
+            ui.label(weak(format!(
+                "{} pieces · {} open ends · {} blocks",
+                l.pieces.len(),
+                free_connectors(l).len(),
+                l.blocks.len()
+            )));
+            let conflicts = doc.heights().conflicts.len();
+            if conflicts > 0 {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("{conflicts} height conflicts"))
+                        .color(theme::ERROR)
+                        .size(11.5),
+                );
+            }
+            if let Some(msg) = &self.message {
+                ui.separator();
+                ui.label(RichText::new(msg).color(theme::WARN).size(11.5));
+            }
+        });
+    }
+
+    fn run_file_action(&mut self, action: FileAction) {
+        let dialog = || rfd::FileDialog::new().add_filter("RailCraft layout", &["railcraft"]);
+        let current_path = self.lock().path().map(PathBuf::from);
+        let result = match action {
+            FileAction::Open => match dialog().pick_file() {
+                Some(path) => self.lock().open(&path).map(|_| ()),
+                None => return,
+            },
+            FileAction::Save if current_path.is_some() => self.lock().save(None).map(|_| ()),
+            FileAction::Save | FileAction::SaveAs => {
+                let mut d = dialog().set_file_name("layout.railcraft");
+                if let Some(dir) = current_path.as_deref().and_then(|p| p.parent()) {
+                    d = d.set_directory(dir);
+                }
+                match d.save_file() {
+                    Some(path) => self.lock().save(Some(&path)).map(|_| ()),
+                    None => return,
+                }
+            }
+        };
+        self.report(result);
+        if matches!(action, FileAction::Open) {
+            self.sel.clear();
         }
     }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Document> {
+        self.doc.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The open end of `piece` nearest to `at`.
+fn nearest_open_end(doc: &Document, piece: u64, at: DVec2) -> Option<EndRef> {
+    free_connectors(doc.layout())
+        .into_iter()
+        .filter(|(id, _, _)| id.0 == piece)
+        .min_by(|a, b| a.2.pos.distance(at).total_cmp(&b.2.pos.distance(at)))
+        .map(|(_, connector, _)| EndRef { piece, connector })
 }
 
 impl eframe::App for RailCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Keyboard: Delete/Backspace removes the selection, F flips it,
-        // Escape clears it.
-        let no_text_focus = ui.ctx().memory(|m| m.focused().is_none());
-        if no_text_focus {
-            let (delete, escape, flip) = ui.input(|i| {
-                (
-                    i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
-                    i.key_pressed(egui::Key::Escape),
-                    i.key_pressed(egui::Key::F),
-                )
-            });
-            if flip {
-                self.flip_selected();
-            }
-            if delete {
-                self.delete_selected();
-            }
-            if escape {
-                self.selected = None;
-            }
+        let shared = self.doc.clone();
+        let mut doc = shared.lock().unwrap_or_else(|e| e.into_inner());
+
+        // An agent may have deleted what is selected, or a layer.
+        self.sel.retain_existing(&doc);
+        let layer_exists = |id: Option<u64>| id.filter(|&l| doc.layout().layer(LayerId(l)).is_some());
+        self.active_track = layer_exists(self.active_track);
+        self.active_drawing = layer_exists(self.active_drawing);
+        self.layer_sel = layer_exists(self.layer_sel);
+
+        self.keyboard(ui, &mut doc);
+
+        let line = egui::Stroke::new(1.0, theme::LINE);
+        egui::Panel::top("menubar")
+            .frame(theme::bar(theme::CHROME, Margin::symmetric(8, 3)).stroke(line))
+            .show_separator_line(false)
+            .show(ui, |ui| self.menu_bar(ui, &mut doc));
+        egui::Panel::top("options")
+            .exact_size(32.0)
+            .frame(theme::bar(theme::PANEL, Margin::symmetric(8, 0)))
+            .show(ui, |ui| self.options_bar(ui, &mut doc));
+        egui::Panel::bottom("status")
+            .exact_size(22.0)
+            .frame(theme::bar(theme::CHROME, Margin::symmetric(8, 0)))
+            .show(ui, |ui| self.status_bar(ui, &doc));
+        egui::Panel::left("tools")
+            .exact_size(40.0)
+            .resizable(false)
+            .frame(theme::bar(theme::CHROME, Margin::symmetric(0, 6)))
+            .show(ui, |ui| self.tool_strip(ui));
+        egui::Panel::right("rail")
+            .exact_size(38.0)
+            .resizable(false)
+            .frame(theme::bar(theme::CHROME, Margin::symmetric(0, 6)))
+            .show(ui, |ui| self.panel_rail(ui));
+
+        if self.dock.library && !self.dock.hidden {
+            egui::Panel::left("library")
+                .default_size(250.0)
+                .size_range(180.0..=420.0)
+                .frame(theme::bar(theme::PANEL, Margin::ZERO))
+                .show(ui, |ui| self.library(ui, &mut doc));
+        }
+        let dock_open = !self.dock.hidden && (self.dock.top.is_some() || self.dock.bottom.is_some());
+        if dock_open {
+            egui::Panel::right("dock")
+                .default_size(290.0)
+                .size_range(220.0..=480.0)
+                .frame(theme::bar(theme::PANEL, Margin::ZERO))
+                .show(ui, |ui| self.dock(ui, &mut doc));
         }
 
-        egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("RailCraft");
-                ui.separator();
-                if ui.button("New").clicked() {
-                    self.layout = Layout::new("Untitled");
-                    self.selected = None;
-                }
-                if ui
-                    .add_enabled(self.selected.is_some(), egui::Button::new("Delete"))
-                    .on_hover_text("Delete the selected piece (Del)")
-                    .clicked()
-                {
-                    self.delete_selected();
-                }
-                if ui
-                    .add_enabled(self.selected.is_some(), egui::Button::new("Flip"))
-                    .on_hover_text("Lay the selected piece the other way round (F)")
-                    .clicked()
-                {
-                    self.flip_selected();
-                }
-                if ui.button("Reset view").clicked() {
-                    self.view = canvas::View::default();
-                }
-            });
-        });
+        let gauge = doc.systems()[self.current_system].gauge;
+        let events = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::CANVAS))
+            .show(ui, |ui| {
+                self.canvas_size = Some(ui.available_size());
+                canvas::show(ui, &mut self.canvas, &doc, &self.sel, gauge)
+            })
+            .inner;
+        for event in events {
+            self.apply_canvas_event(&mut doc, event);
+        }
 
-        egui::Panel::left("palette")
-            .default_size(260.0)
-            .show(ui, |ui| self.palette(ui));
+        drop(doc);
+        if let Some(action) = self.pending.take() {
+            self.run_file_action(action);
+        }
+    }
+}
 
-        egui::Panel::bottom("status").show(ui, |ui| {
-            let selection = self
-                .selected
-                .and_then(|id| self.layout.piece(id))
-                .map(|p| {
-                    format!(
-                        "Selected: {} · F to flip, Del to delete, Esc to deselect",
-                        self.describe(&p.article)
-                    )
-                })
-                .unwrap_or_else(|| "Click a piece to select it".to_owned());
-            ui.label(format!(
-                "{} pieces · {} open ends · {selection} · drag to pan, scroll to zoom",
-                self.layout.pieces.len(),
-                free_connectors(&self.layout).len()
-            ));
+/// Run the MCP server on a background thread for the life of the app.
+/// `RAILCRAFT_MCP_PORT` picks the port (default 7420); "off" disables it.
+fn start_mcp_server(doc: SharedDocument, ctx: egui::Context, status: Arc<Mutex<McpStatus>>) {
+    let set = {
+        let status = status.clone();
+        let ctx = ctx.clone();
+        move |s: McpStatus| {
+            *status.lock().unwrap_or_else(|e| e.into_inner()) = s;
+            ctx.request_repaint();
+        }
+    };
+    let port = match std::env::var("RAILCRAFT_MCP_PORT") {
+        Ok(v) if v.eq_ignore_ascii_case("off") => return set(McpStatus::Disabled),
+        Ok(v) => match v.parse() {
+            Ok(p) => p,
+            Err(_) => return set(McpStatus::Failed(format!("bad RAILCRAFT_MCP_PORT '{v}'"))),
+        },
+        Err(_) => DEFAULT_PORT,
+    };
+    let spawned = std::thread::Builder::new()
+        .name("mcp-server".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => return set(McpStatus::Failed(e.to_string())),
+            };
+            let repaint = ctx.clone();
+            let server = RailCraftServer::new(doc, Some(Arc::new(move || repaint.request_repaint())));
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let ready = {
+                let set = set.clone();
+                move |a| set(McpStatus::Running(a))
+            };
+            if let Err(e) = runtime.block_on(serve_http(server, addr, ready)) {
+                set(McpStatus::Failed(e.to_string()));
+            }
         });
-
-        let gauge = self.system().gauge;
-        egui::CentralPanel::default().show(ui, |ui| {
-            canvas::show(ui, &mut self.view, &self.layout, &mut self.selected, gauge);
-        });
+    if let Err(e) = spawned {
+        *status.lock().unwrap_or_else(|e| e.into_inner()) = McpStatus::Failed(e.to_string());
     }
 }

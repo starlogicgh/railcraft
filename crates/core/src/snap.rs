@@ -37,29 +37,33 @@ pub fn free_connectors(layout: &Layout) -> Vec<(PieceId, usize, Connector)> {
         .collect()
 }
 
-/// Add a piece joined by its connector 0 to an open track end.
-///
-/// `target` picks the open end: a specific `(piece, connector)`, or `None`
-/// for the most recently added open end. On an empty layout (or if the
-/// requested end is not open) the piece is placed at the origin.
+/// Add a piece with its connector `by` joined to the open track end
+/// `target`. Returns `None` (and adds nothing) if `target` is not an open
+/// end or the piece has no connector `by`.
 pub fn attach_piece(
     layout: &mut Layout,
     article: impl Into<String>,
     geometry: PieceGeometry,
-    target: Option<(PieceId, Option<usize>)>,
-) -> PieceId {
-    let free = free_connectors(layout);
-    let end = match target {
-        Some((piece, connector)) => free
+    by: usize,
+    target: (PieceId, usize),
+) -> Option<PieceId> {
+    let local = *geometry.connectors().get(by)?;
+    let (_, _, end) = free_connectors(layout)
+        .into_iter()
+        .find(|&(id, idx, _)| (id, idx) == target)?;
+    let pose = pose_for_connection(local, end);
+    Some(layout.add_piece(article, geometry, pose))
+}
+
+/// The connector of another piece joined to `connector` of `piece`, if any.
+pub fn joined_to(layout: &Layout, piece: PieceId, connector: usize) -> Option<(PieceId, usize)> {
+    let c = *layout.piece(piece)?.world_connectors().get(connector)?;
+    layout.pieces.iter().filter(|p| p.id != piece).find_map(|p| {
+        p.world_connectors()
             .iter()
-            .find(|(id, idx, _)| *id == piece && connector.is_none_or(|c| c == *idx)),
-        None => free.last(),
-    };
-    let pose = match end {
-        Some(&(_, _, c)) => pose_for_connection(geometry.connectors()[0], c),
-        None => Pose::IDENTITY,
-    };
-    layout.add_piece(article, geometry, pose)
+            .position(|o| o.pos.distance(c.pos) < JOIN_TOLERANCE)
+            .map(|i| (p.id, i))
+    })
 }
 
 /// Re-attach a piece by its next connector, at the same place.

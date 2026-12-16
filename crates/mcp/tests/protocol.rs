@@ -1,0 +1,235 @@
+//! An MCP client builds track through the server, over the real protocol.
+
+use railcraft_mcp::{RailCraftServer, railcraft_document::Document};
+use rmcp::{
+    ServiceExt,
+    model::{CallToolRequestParams, CallToolResult},
+};
+use serde_json::{Value, json};
+
+type Client = rmcp::service::RunningService<rmcp::RoleClient, ()>;
+
+async fn connect(doc: railcraft_mcp::railcraft_document::SharedDocument) -> Client {
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server = RailCraftServer::new(doc, None);
+    tokio::spawn(async move {
+        let running = server.serve(server_io).await.expect("server starts");
+        running.waiting().await.ok();
+    });
+    ().serve(client_io).await.expect("client connects")
+}
+
+async fn call(client: &Client, tool: &'static str, args: Value) -> CallToolResult {
+    let args = match args {
+        Value::Object(map) => map,
+        _ => panic!("arguments must be an object"),
+    };
+    client
+        .call_tool(CallToolRequestParams::new(tool).with_arguments(args))
+        .await
+        .expect("call succeeds at protocol level")
+}
+
+fn structured(result: &CallToolResult) -> &Value {
+    assert_ne!(result.is_error, Some(true), "tool failed: {result:?}");
+    result.structured_content.as_ref().expect("structured result")
+}
+
+#[tokio::test]
+async fn agent_builds_a_siding() {
+    let doc = Document::new().shared();
+    let client = connect(doc.clone()).await;
+
+    let tools = client.list_all_tools().await.unwrap();
+    let names: Vec<_> = tools.iter().map(|t| t.name.as_ref()).collect();
+    for expected in [
+        "list_track_systems",
+        "list_pieces",
+        "get_layout",
+        "parts_list",
+        "add_piece",
+        "flip_piece",
+        "delete_pieces",
+        "set_piece_heights",
+        "set_height_rules",
+        "create_layer",
+        "update_layer",
+        "delete_layer",
+        "move_layer",
+        "move_pieces_to_layer",
+        "create_block",
+        "update_block",
+        "delete_block",
+        "set_pieces_block",
+        "add_shape",
+        "update_shape",
+        "delete_shapes",
+    ] {
+        assert!(names.contains(&expected), "missing tool {expected}: {names:?}");
+    }
+
+    let systems = call(&client, "list_track_systems", json!({})).await;
+    assert!(structured(&systems)["systems"].to_string().contains("marklin-c"));
+
+    let turnouts = call(
+        &client,
+        "list_pieces",
+        json!({"system": "marklin-c", "category": "turnout"}),
+    )
+    .await;
+    assert!(structured(&turnouts)["pieces"].to_string().contains("24611"));
+
+    // Turnout, a straight on the main route, a counter-curve on the branch.
+    let t = call(
+        &client,
+        "add_piece",
+        json!({"system": "marklin-c", "article": "24611"}),
+    )
+    .await;
+    let t_id = structured(&t)["id"].as_u64().unwrap();
+    call(
+        &client,
+        "add_piece",
+        json!({"system": "marklin-c", "article": "24188", "attach_to": {"piece": t_id, "connector": 1}}),
+    )
+    .await;
+    let curve = call(
+        &client,
+        "add_piece",
+        json!({"system": "marklin-c", "article": "24224",
+               "attach_to": {"piece": t_id, "connector": 2}, "attach_by": 1}),
+    )
+    .await;
+    let far_end = &structured(&curve)["connectors"][0];
+    assert!((far_end["y"].as_f64().unwrap() - 77.5).abs() < 0.2, "{far_end}");
+
+    let layout = call(&client, "get_layout", json!({})).await;
+    assert_eq!(structured(&layout)["pieces"].as_array().unwrap().len(), 3);
+    assert_eq!(structured(&layout)["open_ends"].as_array().unwrap().len(), 3);
+
+    // The shared document (what the GUI draws) sees the same layout.
+    assert_eq!(doc.lock().unwrap().layout().pieces.len(), 3);
+
+    client.cancel().await.ok();
+}
+
+#[tokio::test]
+async fn errors_come_back_as_tool_errors_with_guidance() {
+    let client = connect(Document::new().shared()).await;
+    call(
+        &client,
+        "add_piece",
+        json!({"system": "marklin-k", "article": "2200"}),
+    )
+    .await;
+    let second = call(
+        &client,
+        "add_piece",
+        json!({"system": "marklin-k", "article": "2200"}),
+    )
+    .await;
+    assert_eq!(second.is_error, Some(true));
+    let text = format!("{:?}", second.content);
+    assert!(text.contains("attach_to"), "{text}");
+
+    let missing = call(&client, "delete_pieces", json!({"pieces": [99]})).await;
+    assert_eq!(missing.is_error, Some(true));
+    client.cancel().await.ok();
+}
+
+#[tokio::test]
+async fn agent_uses_layers_blocks_heights_and_shapes() {
+    let doc = Document::new().shared();
+    let client = connect(doc.clone()).await;
+
+    // Four straights in a row.
+    let mut ids = vec![];
+    let first = call(
+        &client,
+        "add_piece",
+        json!({"system": "marklin-c", "article": "24188"}),
+    )
+    .await;
+    ids.push(structured(&first)["id"].as_u64().unwrap());
+    for _ in 0..3 {
+        let last = *ids.last().unwrap();
+        let p = call(
+            &client,
+            "add_piece",
+            json!({"system": "marklin-c", "article": "24188", "attach_to": {"piece": last, "connector": 1}}),
+        )
+        .await;
+        ids.push(structured(&p)["id"].as_u64().unwrap());
+    }
+
+    // A block over the middle two pieces.
+    let block = call(
+        &client,
+        "create_block",
+        json!({"name": "Platform", "pieces": [ids[1], ids[2]]}),
+    )
+    .await;
+    assert_eq!(structured(&block)["pieces"], json!([ids[1], ids[2]]));
+
+    // Raise the last piece: the run ramps up to it.
+    call(&client, "set_height_rules", json!({"max_grade_percent": 5})).await;
+    call(
+        &client,
+        "set_piece_heights",
+        json!({"pieces": [ids[0]], "height_mm": 0}),
+    )
+    .await;
+    let raised = call(
+        &client,
+        "set_piece_heights",
+        json!({"pieces": [ids[3]], "height_mm": 15}),
+    )
+    .await;
+    assert_eq!(structured(&raised)["pieces"][0]["height_mm"], json!(15.0));
+    let layout = call(&client, "get_layout", json!({})).await;
+    let mid = &structured(&layout)["pieces"][2]["connectors"][0]["z"];
+    assert!((mid.as_f64().unwrap() - 7.5).abs() < 0.01, "{mid}");
+
+    // A baseboard on the benchwork layer, and a scenery layer with a label.
+    let board = call(
+        &client,
+        "add_shape",
+        json!({"geometry": {"kind": "rect", "x1": -100, "y1": -300, "x2": 900, "y2": 300}, "fill": "#c8a878"}),
+    )
+    .await;
+    assert_eq!(structured(&board)["fill"], json!("#c8a878"));
+    let scenery = call(
+        &client,
+        "create_layer",
+        json!({"name": "Labels", "kind": "above"}),
+    )
+    .await;
+    let label_layer = structured(&scenery)["id"].as_u64().unwrap();
+    let label = call(
+        &client,
+        "add_shape",
+        json!({"layer": label_layer, "geometry": {"kind": "text", "x": 200, "y": 100, "text": "Station"}}),
+    )
+    .await;
+    assert_eq!(structured(&label)["layer"], json!(label_layer));
+
+    // Lock the track layer: edits are refused with an explanation.
+    let track = structured(&layout)["pieces"][0]["layer"].as_u64().unwrap();
+    call(&client, "update_layer", json!({"layer": track, "locked": true})).await;
+    let refused = call(&client, "delete_pieces", json!({"pieces": [ids[0]]})).await;
+    assert_eq!(refused.is_error, Some(true));
+    assert!(format!("{:?}", refused.content).contains("locked"));
+    call(&client, "update_layer", json!({"layer": track, "locked": false})).await;
+
+    // Deleting the last piece frees the previous one's end.
+    let deleted = call(&client, "delete_pieces", json!({"pieces": [ids[3]]})).await;
+    assert_eq!(
+        structured(&deleted)["freed_ends"],
+        json!([{"piece": ids[2], "connector": 1}])
+    );
+
+    let parts = call(&client, "parts_list", json!({})).await;
+    assert_eq!(structured(&parts)["total_pieces"], json!(3));
+
+    client.cancel().await.ok();
+}

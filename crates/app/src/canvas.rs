@@ -1,21 +1,85 @@
-//! The 2D track plan canvas.
+//! The 2D plan canvas: draws the layers and turns mouse input into events.
 
-use eframe::egui::{self, Color32, Pos2, Sense, Stroke, Vec2};
-use railcraft_core::{Layout, PieceId, glam::DVec2, snap::free_connectors};
+use crate::selection::Selection;
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2};
+use railcraft_core::{
+    Color, HeightConflict, LayerKind, Layout, PieceId, PlacedPiece, Shape, ShapeKind, glam::DVec2,
+    snap::free_connectors,
+};
+use railcraft_document::{Document, EndRef, ShapeGeometry};
 
-const BACKGROUND: Color32 = Color32::from_rgb(28, 32, 36);
-const GRID: Color32 = Color32::from_rgb(40, 45, 50);
-const BED: Color32 = Color32::from_rgb(72, 78, 86);
-const BED_HOVER: Color32 = Color32::from_rgb(96, 104, 114);
-const BED_SELECTED: Color32 = Color32::from_rgb(45, 115, 200);
+const BACKGROUND: Color32 = crate::theme::CANVAS;
+const GRID: Color32 = Color32::from_rgb(36, 38, 42);
+const NO_BLOCK: Color32 = Color32::from_rgb(88, 94, 102);
 const RAIL: Color32 = Color32::from_rgb(205, 208, 212);
 const JOINT: Color32 = Color32::from_rgb(18, 20, 22);
 const OPEN_END: Color32 = Color32::from_rgb(230, 160, 40);
+const SELECTED: Color32 = Color32::from_rgb(90, 200, 255);
+const HOVER: Color32 = Color32::from_rgb(200, 205, 210);
+const CONFLICT: Color32 = Color32::from_rgb(235, 60, 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Rect,
+    Polygon,
+    Polyline,
+    Text,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 5] = [
+        Tool::Select,
+        Tool::Rect,
+        Tool::Polygon,
+        Tool::Polyline,
+        Tool::Text,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "Select (V)",
+            Tool::Rect => "Rectangle (R)",
+            Tool::Polygon => "Polygon (P)",
+            Tool::Polyline => "Line (L)",
+            Tool::Text => "Text (T)",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Tool::Select => "Click to select, Shift/Cmd-click to add, Shift-drag for a box, drag to pan",
+            Tool::Rect => "Drag to draw a rectangle on the active drawing layer",
+            Tool::Polygon => "Click the corners, double-click or Enter to finish, Esc to cancel",
+            Tool::Polyline => "Click the points, double-click or Enter to finish, Esc to cancel",
+            Tool::Text => "Click to place a label, then edit its text in the inspector",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorMode {
+    Layer,
+    Block,
+    Height,
+}
+
+impl ColorMode {
+    pub const ALL: [ColorMode; 3] = [ColorMode::Layer, ColorMode::Block, ColorMode::Height];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorMode::Layer => "Layer",
+            ColorMode::Block => "Block",
+            ColorMode::Height => "Height",
+        }
+    }
+}
 
 /// Maps layout millimetres (y up) to screen points (y down).
 pub struct View {
     /// Layout point shown at the canvas centre, in mm.
-    pub center: [f64; 2],
+    pub center: DVec2,
     /// Screen points per millimetre.
     pub scale: f32,
 }
@@ -23,7 +87,7 @@ pub struct View {
 impl Default for View {
     fn default() -> Self {
         Self {
-            center: [0.0, 0.0],
+            center: DVec2::ZERO,
             scale: 0.5,
         }
     }
@@ -33,32 +97,149 @@ impl View {
     fn to_screen(&self, rect: egui::Rect, p: DVec2) -> Pos2 {
         rect.center()
             + Vec2::new(
-                (p.x - self.center[0]) as f32 * self.scale,
-                -(p.y - self.center[1]) as f32 * self.scale,
+                (p.x - self.center.x) as f32 * self.scale,
+                -(p.y - self.center.y) as f32 * self.scale,
             )
     }
 
     fn to_world(&self, rect: egui::Rect, p: Pos2) -> DVec2 {
         let d = p - rect.center();
         DVec2::new(
-            self.center[0] + (d.x / self.scale) as f64,
-            self.center[1] - (d.y / self.scale) as f64,
+            self.center.x + (d.x / self.scale) as f64,
+            self.center.y - (d.y / self.scale) as f64,
         )
     }
 }
 
-pub fn show(ui: &mut egui::Ui, view: &mut View, layout: &Layout, selected: &mut Option<PieceId>, gauge: f64) {
-    let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
-    let rect = response.rect;
+pub struct CanvasState {
+    pub view: View,
+    pub tool: Tool,
+    pub color_mode: ColorMode,
+    /// Points of a polygon or line being drawn.
+    draft: Vec<DVec2>,
+    /// Where a rectangle or selection box drag started (world).
+    drag_from: Option<DVec2>,
+    box_select: bool,
+    /// Show the rail height at every joint, whatever the colour mode.
+    pub show_heights: bool,
+    /// Show each piece's article number, whatever the colour mode.
+    pub show_articles: bool,
+    /// Pointer position in layout mm, for the status bar.
+    pub hover: Option<DVec2>,
+    /// Piece under the pointer.
+    pub hover_piece: Option<u64>,
+}
 
-    // Pan.
-    if response.dragged() {
-        let d = response.drag_delta();
-        view.center[0] -= (d.x / view.scale) as f64;
-        view.center[1] += (d.y / view.scale) as f64;
+impl Default for CanvasState {
+    fn default() -> Self {
+        Self {
+            view: View::default(),
+            tool: Tool::Select,
+            color_mode: ColorMode::Layer,
+            draft: Vec::new(),
+            drag_from: None,
+            box_select: false,
+            show_heights: false,
+            show_articles: false,
+            hover: None,
+            hover_piece: None,
+        }
+    }
+}
+
+impl CanvasState {
+    pub fn set_tool(&mut self, tool: Tool) {
+        self.tool = tool;
+        self.draft.clear();
+        self.drag_from = None;
     }
 
-    // Zoom around the cursor.
+    /// Cancel a drawing in progress. Returns whether there was one.
+    pub fn cancel_draft(&mut self) -> bool {
+        let had = !self.draft.is_empty() || self.drag_from.is_some();
+        self.draft.clear();
+        self.drag_from = None;
+        had
+    }
+}
+
+/// What the user did on the canvas; the app applies it to the document.
+pub enum CanvasEvent {
+    /// `at` is where the piece was clicked (world mm).
+    SelectPiece {
+        id: u64,
+        at: DVec2,
+        additive: bool,
+    },
+    SelectEnd(EndRef),
+    SelectShape {
+        id: u64,
+        additive: bool,
+    },
+    SelectBox {
+        pieces: Vec<u64>,
+        shapes: Vec<u64>,
+        additive: bool,
+    },
+    ClearSelection,
+    AddShape(ShapeGeometry),
+}
+
+fn c32(c: Color) -> Color32 {
+    Color32::from_rgb(c.0[0], c.0[1], c.0[2])
+}
+
+fn dim(c: Color32) -> Color32 {
+    c.lerp_to_gamma(BACKGROUND, 0.55)
+}
+
+/// Blue (low) through green and yellow to red (high).
+fn height_color(t: f32) -> Color32 {
+    const STOPS: [(f32, [u8; 3]); 5] = [
+        (0.0, [60, 110, 220]),
+        (0.25, [40, 180, 200]),
+        (0.5, [70, 190, 90]),
+        (0.75, [230, 200, 50]),
+        (1.0, [230, 80, 60]),
+    ];
+    let t = t.clamp(0.0, 1.0);
+    let i = STOPS
+        .iter()
+        .rposition(|s| s.0 <= t)
+        .unwrap_or(0)
+        .min(STOPS.len() - 2);
+    let (a, b) = (STOPS[i], STOPS[i + 1]);
+    let f = (t - a.0) / (b.0 - a.0);
+    let mix = |k: usize| (a.1[k] as f32 + (b.1[k] as f32 - a.1[k] as f32) * f) as u8;
+    Color32::from_rgb(mix(0), mix(1), mix(2))
+}
+
+pub fn show(
+    ui: &mut egui::Ui,
+    state: &mut CanvasState,
+    doc: &Document,
+    sel: &Selection,
+    gauge: f64,
+) -> Vec<CanvasEvent> {
+    let layout = doc.layout();
+    let report = doc.heights();
+    let mut events = Vec::new();
+    let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+    let rect = response.rect;
+    let view = &mut state.view;
+    let modifiers = ui.input(|i| i.modifiers);
+    let additive = modifiers.shift || modifiers.command;
+
+    // --- Pan and zoom -------------------------------------------------------------
+    let pan_button = response.dragged_by(egui::PointerButton::Middle)
+        || response.dragged_by(egui::PointerButton::Secondary);
+    let primary_pans =
+        state.tool == Tool::Select && !state.box_select && response.dragged_by(egui::PointerButton::Primary);
+    if pan_button || primary_pans {
+        let d = response.drag_delta();
+        view.center.x -= (d.x / view.scale) as f64;
+        view.center.y += (d.y / view.scale) as f64;
+    }
     if let Some(cursor) = response.hover_pos() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         let factor = ui.input(|i| i.zoom_delta()) * (scroll * 0.002).exp();
@@ -66,23 +247,147 @@ pub fn show(ui: &mut egui::Ui, view: &mut View, layout: &Layout, selected: &mut 
             let before = view.to_world(rect, cursor);
             view.scale = (view.scale * factor).clamp(0.02, 20.0);
             let after = view.to_world(rect, cursor);
-            view.center[0] += before.x - after.x;
-            view.center[1] += before.y - after.y;
+            view.center += before - after;
         }
     }
 
-    // Picking: within half a track bed, or a few screen points when zoomed out.
+    // --- Picking --------------------------------------------------------------------
     let bed_width = gauge * 2.4;
     let tolerance = (bed_width / 2.0).max(6.0 / view.scale as f64);
-    let hovered = response
-        .hover_pos()
-        .and_then(|p| layout.hit_test(view.to_world(rect, p), tolerance));
-    if response.clicked() {
-        *selected = response
-            .interact_pointer_pos()
-            .and_then(|p| layout.hit_test(view.to_world(rect, p), tolerance));
+    let editable = |p: &PlacedPiece| layout.is_editable(p.layer);
+    let pointer_world = response.hover_pos().map(|p| view.to_world(rect, p));
+    let open_ends: Vec<(PieceId, usize, railcraft_core::Connector)> = free_connectors(layout)
+        .into_iter()
+        .filter(|(id, _, _)| layout.piece(*id).is_some_and(editable))
+        .collect();
+    let end_at = |w: DVec2| {
+        let r = (12.0 / view.scale as f64).max(gauge);
+        open_ends
+            .iter()
+            .filter(|(_, _, c)| c.pos.distance(w) <= r)
+            .min_by(|a, b| a.2.pos.distance(w).total_cmp(&b.2.pos.distance(w)))
+            .map(|&(id, connector, _)| EndRef {
+                piece: id.0,
+                connector,
+            })
+    };
+    let hovered_piece = match state.tool {
+        Tool::Select => pointer_world.and_then(|w| layout.hit_test_where(w, tolerance, editable)),
+        _ => None,
+    };
+    let hovered_end = match state.tool {
+        Tool::Select => pointer_world.and_then(end_at),
+        _ => None,
+    };
+
+    // --- Tools ----------------------------------------------------------------------
+    let world_at = |p: Pos2| view.to_world(rect, p);
+    match state.tool {
+        Tool::Select => {
+            if response.drag_started_by(egui::PointerButton::Primary) && modifiers.shift {
+                state.box_select = true;
+                state.drag_from = response.interact_pointer_pos().map(world_at);
+            }
+            if state.box_select && response.drag_stopped() {
+                if let (Some(a), Some(b)) = (
+                    state.drag_from,
+                    pointer_world.or(response.interact_pointer_pos().map(world_at)),
+                ) {
+                    let (min, max) = (a.min(b), a.max(b));
+                    let inside = |p: DVec2| p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y;
+                    let pieces = layout
+                        .pieces
+                        .iter()
+                        .filter(|p| editable(p) && p.world_paths(10.0).iter().flatten().any(|&q| inside(q)))
+                        .map(|p| p.id.0)
+                        .collect();
+                    let shapes = layout
+                        .shapes
+                        .iter()
+                        .filter(|s| layout.is_editable(s.layer) && s.outline().iter().any(|&q| inside(q)))
+                        .map(|s| s.id.0)
+                        .collect();
+                    events.push(CanvasEvent::SelectBox {
+                        pieces,
+                        shapes,
+                        additive: true,
+                    });
+                }
+                state.box_select = false;
+                state.drag_from = None;
+            }
+            if response.clicked()
+                && let Some(w) = response.interact_pointer_pos().map(world_at)
+            {
+                if let Some(end) = end_at(w).filter(|_| !additive) {
+                    events.push(CanvasEvent::SelectEnd(end));
+                } else if let Some(id) = layout.hit_test_where(w, tolerance, editable) {
+                    events.push(CanvasEvent::SelectPiece {
+                        id: id.0,
+                        at: w,
+                        additive,
+                    });
+                } else if let Some(id) = layout.hit_test_shape(w, 4.0 / view.scale as f64) {
+                    events.push(CanvasEvent::SelectShape { id: id.0, additive });
+                } else if !additive {
+                    events.push(CanvasEvent::ClearSelection);
+                }
+            }
+        }
+        Tool::Rect => {
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                state.drag_from = response.interact_pointer_pos().map(world_at);
+            }
+            if response.drag_stopped()
+                && let (Some(a), Some(b)) = (state.drag_from.take(), pointer_world)
+                && a.distance(b) > 1.0
+            {
+                events.push(CanvasEvent::AddShape(ShapeGeometry::Rect {
+                    x1: a.x,
+                    y1: a.y,
+                    x2: b.x,
+                    y2: b.y,
+                }));
+            }
+        }
+        Tool::Polygon | Tool::Polyline => {
+            let needed = if state.tool == Tool::Polygon { 3 } else { 2 };
+            if response.clicked()
+                && let Some(w) = response.interact_pointer_pos().map(world_at)
+            {
+                state.draft.push(w);
+            }
+            let finish = response.double_clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if finish {
+                // A double-click also registered as a click: drop the repeated point.
+                state.draft.dedup_by(|a, b| a.distance(*b) < 1.0);
+                if state.draft.len() >= needed {
+                    let points = state.draft.iter().map(|p| [p.x, p.y]).collect();
+                    events.push(CanvasEvent::AddShape(if state.tool == Tool::Polygon {
+                        ShapeGeometry::Polygon { points }
+                    } else {
+                        ShapeGeometry::Polyline { points }
+                    }));
+                }
+                state.draft.clear();
+            }
+        }
+        Tool::Text => {
+            if response.clicked()
+                && let Some(w) = response.interact_pointer_pos().map(world_at)
+            {
+                events.push(CanvasEvent::AddShape(ShapeGeometry::Text {
+                    x: w.x,
+                    y: w.y,
+                    text: "Label".into(),
+                    size: Some(40.0),
+                }));
+            }
+        }
     }
 
+    // --- Drawing ----------------------------------------------------------------------
+    let view = &state.view;
     painter.rect_filled(rect, 0.0, BACKGROUND);
     draw_grid(&painter, rect, view);
 
@@ -91,38 +396,254 @@ pub fn show(ui: &mut egui::Ui, view: &mut View, layout: &Layout, selected: &mut 
             .map(|&p| view.to_screen(rect, p))
             .collect::<Vec<Pos2>>()
     };
+    let (lo, hi) = report.range();
+    let conflicted: Vec<PieceId> = report.conflicts.iter().flat_map(|c| c.pieces()).collect();
+
+    for layer in layout.draw_order() {
+        if !layer.visible {
+            continue;
+        }
+        match layer.kind {
+            LayerKind::Track => {
+                let pieces: Vec<&PlacedPiece> =
+                    layout.pieces.iter().filter(|p| p.layer == layer.id).collect();
+                draw_track(
+                    &painter,
+                    rect,
+                    view,
+                    layout,
+                    &pieces,
+                    gauge,
+                    |p| {
+                        let base = match state.color_mode {
+                            ColorMode::Layer => c32(layer.color),
+                            ColorMode::Block => p
+                                .block
+                                .and_then(|b| layout.block(b))
+                                .map_or(NO_BLOCK, |b| c32(b.color)),
+                            ColorMode::Height => {
+                                let t = if hi > lo {
+                                    ((report.piece_height(p.id) - lo) / (hi - lo)) as f32
+                                } else {
+                                    0.5
+                                };
+                                height_color(t)
+                            }
+                        };
+                        if layer.locked { dim(base) } else { base }
+                    },
+                    |p| {
+                        if sel.pieces.contains(&p.id.0) {
+                            Some(SELECTED)
+                        } else if conflicted.contains(&p.id) {
+                            Some(CONFLICT)
+                        } else if Some(p.id) == hovered_piece {
+                            Some(HOVER)
+                        } else {
+                            None
+                        }
+                    },
+                );
+            }
+            LayerKind::Below | LayerKind::Above => {
+                for shape in layout.shapes.iter().filter(|s| s.layer == layer.id) {
+                    draw_shape(&painter, rect, view, shape, layer.locked);
+                    if sel.shapes.contains(&shape.id.0) {
+                        let outline = to_screen(&shape.outline());
+                        painter.add(egui::Shape::closed_line(outline, Stroke::new(2.0, SELECTED)));
+                    }
+                }
+            }
+        }
+    }
+
+    // Overlays: block names, heights, conflicts, open and selected ends.
+    if state.color_mode == ColorMode::Block {
+        for block in &layout.blocks {
+            let pts: Vec<DVec2> = layout
+                .block_pieces(block.id)
+                .filter(|p| layout.is_visible(p.layer))
+                .filter_map(|p| {
+                    let main = p.world_paths(20.0).into_iter().next()?;
+                    main.get(main.len() / 2).copied()
+                })
+                .collect();
+            if pts.is_empty() {
+                continue;
+            }
+            let c = pts.iter().fold(DVec2::ZERO, |a, &b| a + b) / pts.len() as f64;
+            painter.text(
+                view.to_screen(rect, c) + Vec2::new(0.0, -(bed_width as f32 * view.scale).max(6.0)),
+                Align2::CENTER_BOTTOM,
+                &block.name,
+                FontId::proportional(13.0),
+                c32(block.color).lerp_to_gamma(Color32::WHITE, 0.4),
+            );
+        }
+    }
+    if state.show_articles && view.scale >= 0.2 {
+        draw_article_labels(&painter, rect, view, layout);
+    }
+    if state.show_heights && view.scale >= 0.2 {
+        draw_height_labels(&painter, rect, view, layout, report);
+    }
+    for c in &report.conflicts {
+        if let HeightConflict::Clearance { at, .. } = c {
+            let p = view.to_screen(rect, *at);
+            painter.circle_stroke(p, 9.0, Stroke::new(2.5, CONFLICT));
+        }
+    }
+    for &(id, connector, c) in &open_ends {
+        let p = view.to_screen(rect, c.pos);
+        let end = EndRef {
+            piece: id.0,
+            connector,
+        };
+        if sel.end == Some(end) {
+            let dir = DVec2::from_angle(c.heading);
+            let tip = view.to_screen(rect, c.pos + dir * (30.0 / view.scale as f64).min(60.0));
+            painter.arrow(p, tip - p, Stroke::new(2.5, SELECTED));
+            painter.circle_stroke(p, 7.0, Stroke::new(2.5, SELECTED));
+        } else if hovered_end == Some(end) {
+            painter.circle_stroke(p, 7.0, Stroke::new(2.0, OPEN_END));
+        }
+        painter.circle_filled(p, 4.0, OPEN_END);
+    }
+
+    // Tool previews.
+    if let (Some(a), Some(b)) = (state.drag_from, pointer_world)
+        && (state.tool == Tool::Rect || state.box_select)
+    {
+        let r = egui::Rect::from_two_pos(view.to_screen(rect, a), view.to_screen(rect, b));
+        painter.rect_stroke(r, 0.0, Stroke::new(1.5, SELECTED), egui::StrokeKind::Middle);
+    }
+    if !state.draft.is_empty() {
+        let mut pts = to_screen(&state.draft);
+        if let Some(p) = response.hover_pos() {
+            pts.push(p);
+        }
+        painter.add(egui::Shape::line(pts, Stroke::new(1.5, SELECTED)));
+    }
+
+    if state.tool != Tool::Select && response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    state.hover = pointer_world;
+    state.hover_piece = hovered_piece.map(|p| p.0);
+    events
+}
+
+/// Article number of every piece, at the middle of its main route, on the
+/// right of the track (heights go on the left).
+fn draw_article_labels(painter: &egui::Painter, rect: egui::Rect, view: &View, layout: &Layout) {
+    let font = FontId::monospace(10.5);
+    for p in layout.pieces.iter().filter(|p| layout.is_visible(p.layer)) {
+        let Some(main) = p.world_paths(10.0).into_iter().next() else {
+            continue;
+        };
+        if main.len() < 2 {
+            continue;
+        }
+        let i = main.len() / 2;
+        let (a, b) = (main[i - 1], main[i.min(main.len() - 1)]);
+        let mid = (a + b) / 2.0;
+        let right = -(b - a).normalize_or_zero().perp();
+        let article = p.article.split_once('/').map_or(p.article.as_str(), |(_, a)| a);
+        let galley = painter.layout_no_wrap(article.to_owned(), font.clone(), Color32::from_gray(235));
+        let anchor = view.to_screen(rect, mid) + Vec2::new(right.x as f32, -right.y as f32) * 16.0;
+        let r = egui::Rect::from_center_size(anchor, galley.size() + Vec2::new(6.0, 2.0));
+        painter.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(18, 19, 22, 215));
+        painter.galley(r.min + Vec2::new(3.0, 1.0), galley, Color32::from_gray(235));
+    }
+}
+
+/// Rail height at every joint, as small tags. Hard-set pieces show their
+/// height in the accent colour.
+fn draw_height_labels(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view: &View,
+    layout: &Layout,
+    report: &railcraft_core::HeightReport,
+) {
+    let mut labelled: Vec<DVec2> = Vec::new();
+    let font = FontId::monospace(10.5);
+    for p in layout.pieces.iter().filter(|p| layout.is_visible(p.layer)) {
+        let Some(z) = report.connector_heights.get(&p.id) else {
+            continue;
+        };
+        for (c, h) in p.world_connectors().iter().zip(z) {
+            if labelled.iter().any(|q| q.distance(c.pos) < 1.0) {
+                continue;
+            }
+            labelled.push(c.pos);
+            let color = if p.height.is_some() {
+                crate::theme::ACCENT
+            } else {
+                Color32::from_gray(225)
+            };
+            let galley = painter.layout_no_wrap(format!("{h:.0}"), font.clone(), color);
+            // Put the tag beside the track, on the left of its heading.
+            let side = DVec2::from_angle(c.heading).perp();
+            let anchor = view.to_screen(rect, c.pos) + Vec2::new(side.x as f32, -side.y as f32) * 14.0;
+            let r = egui::Rect::from_center_size(anchor, galley.size() + Vec2::new(6.0, 2.0));
+            painter.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(18, 19, 22, 215));
+            painter.galley(r.min + Vec2::new(3.0, 1.0), galley, color);
+        }
+    }
+}
+
+/// Draw pieces: selection/hover/conflict halo, bed, rails, joints.
+#[allow(clippy::too_many_arguments)]
+fn draw_track(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view: &View,
+    _layout: &Layout,
+    pieces: &[&PlacedPiece],
+    gauge: f64,
+    color: impl Fn(&PlacedPiece) -> Color32,
+    halo: impl Fn(&PlacedPiece) -> Option<Color32>,
+) {
+    let to_screen = |pts: &[DVec2]| {
+        pts.iter()
+            .map(|&p| view.to_screen(rect, p))
+            .collect::<Vec<Pos2>>()
+    };
+    let bed_width = gauge * 2.4;
     let bed_px = (bed_width as f32 * view.scale).max(3.0);
     let show_rails = gauge as f32 * view.scale >= 4.0;
+    let paths: Vec<Vec<Vec<DVec2>>> = pieces.iter().map(|p| p.world_paths(5.0)).collect();
 
-    for piece in &layout.pieces {
-        let color = if Some(piece.id) == *selected {
-            BED_SELECTED
-        } else if Some(piece.id) == hovered {
-            BED_HOVER
-        } else {
-            BED
-        };
-        let paths = piece.world_paths(5.0);
-        for pts in &paths {
-            painter.add(egui::Shape::line(to_screen(pts), Stroke::new(bed_px, color)));
+    for (piece, paths) in pieces.iter().zip(&paths) {
+        if let Some(h) = halo(piece) {
+            for pts in paths {
+                painter.add(egui::Shape::line(to_screen(pts), Stroke::new(bed_px + 6.0, h)));
+            }
+        }
+    }
+    for (piece, paths) in pieces.iter().zip(&paths) {
+        let c = color(piece);
+        for pts in paths {
+            painter.add(egui::Shape::line(to_screen(pts), Stroke::new(bed_px, c)));
         }
         let rail = Stroke::new((1.2 * view.scale).clamp(1.0, 3.0), RAIL);
-        for pts in &paths {
+        for pts in paths {
             if show_rails {
                 for side in [-1.0, 1.0] {
-                    let offset = offset_polyline(pts, side * gauge / 2.0);
-                    painter.add(egui::Shape::line(to_screen(&offset), rail));
+                    painter.add(egui::Shape::line(
+                        to_screen(&offset_polyline(pts, side * gauge / 2.0)),
+                        rail,
+                    ));
                 }
             } else {
                 painter.add(egui::Shape::line(to_screen(pts), Stroke::new(1.0, RAIL)));
             }
         }
     }
-
-    // Rail joints: a dark line across the bed at every track end,
-    // so the individual pieces stay visible.
+    // Rail joints: a dark line across the bed at every track end.
     let joint = Stroke::new(2.0, JOINT);
-    for piece in &layout.pieces {
+    for piece in pieces {
         for c in piece.world_connectors() {
             let across = DVec2::from_angle(c.heading).perp() * (bed_width / 2.0);
             painter.line_segment(
@@ -134,10 +655,88 @@ pub fn show(ui: &mut egui::Ui, view: &mut View, layout: &Layout, selected: &mut 
             );
         }
     }
+}
 
-    for (_, _, c) in free_connectors(layout) {
-        painter.circle_filled(view.to_screen(rect, c.pos), 4.0, OPEN_END);
+fn draw_shape(painter: &egui::Painter, rect: egui::Rect, view: &View, shape: &Shape, locked: bool) {
+    let adjust = |c: Color32| if locked { dim(c) } else { c };
+    let stroke = Stroke::new(
+        (shape.stroke_width as f32 * view.scale).max(1.0),
+        adjust(c32(shape.stroke)),
+    );
+    let pts: Vec<Pos2> = shape.outline().iter().map(|&p| view.to_screen(rect, p)).collect();
+    match &shape.kind {
+        ShapeKind::Text { pos, text, size } => {
+            let px = *size as f32 * view.scale;
+            if px >= 4.0 {
+                painter.text(
+                    view.to_screen(rect, *pos),
+                    Align2::LEFT_BOTTOM,
+                    text,
+                    FontId::proportional(px),
+                    adjust(c32(shape.stroke)),
+                );
+            }
+        }
+        ShapeKind::Polyline { .. } => {
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+        ShapeKind::Rect { .. } | ShapeKind::Polygon { .. } => {
+            if let Some(fill) = shape.fill {
+                let mut mesh = egui::Mesh::default();
+                let color = adjust(c32(fill));
+                for &p in &pts {
+                    mesh.colored_vertex(p, color);
+                }
+                for [a, b, c] in triangulate(&shape.outline()) {
+                    mesh.add_triangle(a as u32, b as u32, c as u32);
+                }
+                painter.add(egui::Shape::mesh(mesh));
+            }
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
     }
+}
+
+/// Ear-clipping triangulation of a simple polygon (convex or not).
+fn triangulate(poly: &[DVec2]) -> Vec<[usize; 3]> {
+    let n = poly.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let area: f64 = (0..n).map(|i| poly[i].perp_dot(poly[(i + 1) % n])).sum();
+    let ccw = area > 0.0;
+    let mut idx: Vec<usize> = (0..n).collect();
+    let mut out = Vec::new();
+    let mut guard = 0;
+    while idx.len() > 3 && guard < n * n {
+        guard += 1;
+        let m = idx.len();
+        let mut clipped = false;
+        for k in 0..m {
+            let (ia, ib, ic) = (idx[(k + m - 1) % m], idx[k], idx[(k + 1) % m]);
+            let (a, b, c) = (poly[ia], poly[ib], poly[ic]);
+            let cross = (b - a).perp_dot(c - b);
+            if (cross > 0.0) != ccw || cross.abs() < 1e-12 {
+                continue;
+            }
+            let contains = idx.iter().any(|&j| {
+                j != ia && j != ib && j != ic && railcraft_core::layout::point_in_polygon(poly[j], &[a, b, c])
+            });
+            if !contains {
+                out.push([ia, ib, ic]);
+                idx.remove(k);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if idx.len() == 3 {
+        out.push([idx[0], idx[1], idx[2]]);
+    }
+    out
 }
 
 /// Offset a polyline sideways by `d` (positive = left of the direction of travel).
@@ -182,5 +781,30 @@ fn draw_grid(painter: &egui::Painter, rect: egui::Rect, view: &View) {
             stroke,
         );
         y += step;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn triangulates_a_concave_polygon() {
+        // An L shape: 6 corners, 4 triangles, total area 3.
+        let l = [
+            DVec2::new(0.0, 0.0),
+            DVec2::new(2.0, 0.0),
+            DVec2::new(2.0, 1.0),
+            DVec2::new(1.0, 1.0),
+            DVec2::new(1.0, 2.0),
+            DVec2::new(0.0, 2.0),
+        ];
+        let tris = triangulate(&l);
+        assert_eq!(tris.len(), 4);
+        let area: f64 = tris
+            .iter()
+            .map(|t| ((l[t[1]] - l[t[0]]).perp_dot(l[t[2]] - l[t[0]]) / 2.0).abs())
+            .sum();
+        assert!((area - 3.0).abs() < 1e-9);
     }
 }

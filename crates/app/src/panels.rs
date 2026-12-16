@@ -1,0 +1,1126 @@
+//! Side panels: the track library and the dock (properties, heights,
+//! layers, blocks, parts). Every change goes through a `Document`
+//! operation, the same ones the MCP tools use.
+
+use crate::canvas::ColorMode;
+use crate::icons::{self, Icon};
+use crate::selection::Selection;
+use crate::{Pane, RailCraftApp, Renaming, theme};
+use eframe::egui::{self, Color32, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
+use railcraft_catalog::Category;
+use railcraft_core::Color;
+use railcraft_document::{
+    BlockChanges, Document, LayerChanges, LayerKindView, LayerView, PieceView, ShapeGeometry, ShapeStyle,
+};
+
+/// A change chosen inside a row, applied after the row is drawn.
+type Deferred = Box<dyn FnOnce(&mut RailCraftApp, &mut Document)>;
+
+const ROW_HEIGHT: f32 = 26.0;
+
+fn rgb(hex: &str) -> [u8; 3] {
+    Color::from_hex(hex).map_or([128; 3], |c| c.0)
+}
+
+fn hex(c: [u8; 3]) -> String {
+    Color(c).hex()
+}
+
+fn kind_label(kind: LayerKindView) -> &'static str {
+    match kind {
+        LayerKindView::Below => "Below track",
+        LayerKindView::Track => "Track",
+        LayerKindView::Above => "Above track",
+    }
+}
+
+fn weak(text: impl Into<String>) -> RichText {
+    RichText::new(text).color(theme::TEXT_WEAK)
+}
+
+/// A small square colour button that opens a picker.
+fn color_swatch(ui: &mut egui::Ui, color: &mut [u8; 3]) -> bool {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size = vec2(14.0, 14.0);
+        ui.color_edit_button_srgb(color).changed()
+    })
+    .inner
+}
+
+/// A strip with a close button at the right, as at the top of a panel.
+/// Returns whether close was clicked.
+fn close_button(ui: &mut egui::Ui, strip: Rect, id: &str) -> bool {
+    let rect = Rect::from_center_size(pos2(strip.right() - 16.0, strip.center().y), vec2(18.0, 18.0));
+    let response = ui
+        .interact(rect, ui.scope_id().with(id), Sense::click())
+        .on_hover_text("Close panel");
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 3.0, theme::HOVER_BG);
+    }
+    let color = if response.hovered() {
+        Color32::WHITE
+    } else {
+        theme::TEXT_WEAK
+    };
+    icons::paint(ui.painter(), rect.shrink(4.0), Icon::Close, color);
+    response.clicked()
+}
+
+/// A panel header strip: tabs on the left, a close button on the right.
+/// Returns the tab clicked, and whether close was clicked.
+fn tab_strip(ui: &mut egui::Ui, titles: &[&str], current: usize) -> (Option<usize>, bool) {
+    let mut picked = None;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, theme::CHROME);
+    ui.painter()
+        .hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, theme::LINE));
+    let mut x = rect.left() + 10.0;
+    for (i, title) in titles.iter().enumerate() {
+        let active = i == current;
+        let galley = ui.painter().layout_no_wrap(
+            (*title).to_owned(),
+            egui::FontId::proportional(12.0),
+            Color32::PLACEHOLDER,
+        );
+        let tab = Rect::from_min_size(
+            pos2(x - 6.0, rect.top()),
+            vec2(galley.size().x + 12.0, rect.height()),
+        );
+        let response = ui.interact(tab, ui.scope_id().with(("tab", i)), Sense::click());
+        let color = if active {
+            theme::TEXT
+        } else if response.hovered() {
+            Color32::WHITE
+        } else {
+            theme::TEXT_WEAK
+        };
+        ui.painter()
+            .galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, color);
+        if active {
+            ui.painter().hline(
+                tab.x_range().shrink(2.0),
+                rect.bottom() - 1.5,
+                Stroke::new(2.0, theme::ACCENT),
+            );
+        }
+        if response.clicked() {
+            picked = Some(i);
+        }
+        x = tab.right() + 8.0;
+    }
+    let close = close_button(ui, rect, "close");
+    (picked, close)
+}
+
+/// A full-width list row. The row's own click area is registered before
+/// its content, so buttons inside the row (eye, lock, swatch, name) sit on
+/// top and get their clicks; clicks elsewhere on the row go to the row.
+fn list_row(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    highlighted: bool,
+    content: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ROW_HEIGHT));
+    let response = ui.interact(rect, ui.scope_id().with(("row", id)), Sense::click());
+    if highlighted {
+        ui.painter().rect_filled(rect, 0.0, theme::ACTIVE_BG);
+        ui.painter()
+            .vline(rect.left() + 1.0, rect.y_range(), Stroke::new(2.0, theme::ACCENT));
+    } else if ui.rect_contains_pointer(rect) {
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 10));
+    }
+    let inner = rect.shrink2(vec2(8.0, 0.0));
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        content,
+    );
+    ui.advance_cursor_after_rect(rect);
+    response
+}
+
+impl RailCraftApp {
+    // --- Library ---------------------------------------------------------------------
+
+    pub(crate) fn library(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let (_, close) = tab_strip(ui, &["Library"], 0);
+        if close {
+            self.dock.library = false;
+        }
+
+        egui::Frame::NONE.inner_margin(Margin::same(8)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let mut current = self.current_system;
+            egui::ComboBox::from_id_salt("track_system")
+                .selected_text(&doc.systems()[current].name)
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for (i, sys) in doc.systems().iter().enumerate() {
+                        ui.selectable_value(&mut current, i, &sys.name);
+                    }
+                });
+            self.current_system = current;
+            ui.add(
+                egui::TextEdit::singleline(&mut self.library_filter)
+                    .hint_text("Search article or name")
+                    .desired_width(f32::INFINITY),
+            );
+            let target = match self.attach_target(doc) {
+                Some(end) => format!("Joins piece {} at end {}", end.piece, end.connector),
+                None if doc.layout().pieces.is_empty() => "First piece goes at the origin".to_owned(),
+                None => "No open end: select one on the canvas".to_owned(),
+            };
+            ui.label(weak(target).size(11.0));
+        });
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            ui.cursor().top(),
+            Stroke::new(1.0, theme::LINE),
+        );
+
+        let filter = self.library_filter.trim().to_lowercase();
+        let mut clicked = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let system = &doc.systems()[self.current_system];
+                for category in Category::ALL {
+                    let pieces: Vec<_> = system
+                        .pieces
+                        .iter()
+                        .filter(|p| p.category == category)
+                        .filter(|p| {
+                            filter.is_empty()
+                                || p.article.to_lowercase().contains(&filter)
+                                || p.name.to_lowercase().contains(&filter)
+                        })
+                        .collect();
+                    if pieces.is_empty() {
+                        continue;
+                    }
+                    egui::Frame::NONE
+                        .inner_margin(Margin {
+                            left: 8,
+                            right: 8,
+                            top: 6,
+                            bottom: 2,
+                        })
+                        .show(ui, |ui| {
+                            ui.label(
+                                weak(format!(
+                                    "{}  ·  {}",
+                                    category.label().to_uppercase(),
+                                    pieces.len()
+                                ))
+                                .size(10.0),
+                            );
+                        });
+                    for piece in pieces {
+                        let mut response = list_row(ui, &piece.article, false, |ui| {
+                            ui.label(RichText::new(&piece.article).monospace().color(theme::TEXT_WEAK));
+                            ui.label(&piece.name);
+                        });
+                        if let Some(note) = &piece.note {
+                            response = response.on_hover_text(note);
+                        }
+                        if response.clicked() {
+                            clicked = Some(piece.article.clone());
+                        }
+                    }
+                }
+            });
+        if let Some(article) = clicked {
+            self.append_piece(doc, &article);
+        }
+    }
+
+    // --- Dock ---------------------------------------------------------------------------
+
+    pub(crate) fn dock(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let width = ui.available_width();
+        let total = ui.available_height();
+        let both = self.dock.top.is_some() && self.dock.bottom.is_some();
+        if let Some(pane) = self.dock.top {
+            let height = if both { (total * 0.48).max(160.0) } else { total };
+            ui.allocate_ui(vec2(width, height), |ui| {
+                ui.set_min_height(height);
+                self.pane_group(ui, doc, &Pane::TOP, pane, "dock_top");
+            });
+        }
+        if let Some(pane) = self.dock.bottom {
+            if both {
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    ui.cursor().top(),
+                    Stroke::new(1.0, theme::LINE),
+                );
+            }
+            let height = ui.available_height();
+            ui.allocate_ui(vec2(width, height), |ui| {
+                self.pane_group(ui, doc, &Pane::BOTTOM, pane, "dock_bottom");
+            });
+        }
+    }
+
+    fn pane_group(&mut self, ui: &mut egui::Ui, doc: &mut Document, panes: &[Pane], pane: Pane, id: &str) {
+        let titles: Vec<&str> = panes.iter().map(|p| p.title()).collect();
+        let current = panes.iter().position(|&p| p == pane).unwrap_or(0);
+        let (picked, close) = ui.push_id(id, |ui| tab_strip(ui, &titles, current)).inner;
+        if let Some(i) = picked {
+            self.dock.show(panes[i]);
+        }
+        if close {
+            if pane.on_top() {
+                self.dock.top = None;
+            } else {
+                self.dock.bottom = None;
+            }
+        }
+        egui::ScrollArea::vertical()
+            .id_salt(id)
+            .auto_shrink([false, false])
+            .show(ui, |ui| match pane {
+                Pane::Properties => padded(ui, |ui| self.properties(ui, doc)),
+                Pane::Heights => padded(ui, |ui| self.heights(ui, doc)),
+                Pane::Layers => self.layers(ui, doc),
+                Pane::Blocks => self.blocks(ui, doc),
+                Pane::Parts => padded(ui, |ui| parts_list(ui, doc)),
+            });
+    }
+
+    // --- Properties ------------------------------------------------------------------
+
+    fn properties(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
+        if let Some(id) = self.sel.single_shape() {
+            return self.shape_properties(ui, doc, id);
+        }
+        let pieces: Vec<PieceView> = self
+            .sel
+            .pieces
+            .iter()
+            .filter_map(|&id| doc.piece_view(id).ok())
+            .collect();
+        if pieces.is_empty() {
+            if self.sel.shapes.is_empty() {
+                ui.label(weak(
+                    "Nothing selected.\n\nClick a piece, or an orange open end to choose where the next \
+                     library piece joins. Shift-drag selects a box.",
+                ));
+            } else {
+                ui.label(format!("{} shapes selected", self.sel.shapes.len()));
+            }
+            return;
+        }
+        let ids: Vec<u64> = pieces.iter().map(|p| p.id).collect();
+
+        egui::Grid::new("props")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                if let [p] = pieces.as_slice() {
+                    ui.label(weak("Piece"));
+                    ui.label(RichText::new(format!("{} {}", p.article, p.name)).strong());
+                    ui.end_row();
+                    ui.label(weak("Id"));
+                    ui.label(format!("#{}", p.id));
+                    ui.end_row();
+                    ui.label(weak("Position"));
+                    ui.label(format!("{:.1}, {:.1} mm  ·  {:.1}°", p.x, p.y, p.rotation_deg));
+                    ui.end_row();
+                    if let Some(end) = self.sel.end {
+                        ui.label(weak("Next joins"));
+                        ui.label(format!("end {}", end.connector));
+                        ui.end_row();
+                    }
+                } else {
+                    ui.label(weak("Selection"));
+                    ui.label(RichText::new(format!("{} pieces", pieces.len())).strong());
+                    ui.end_row();
+                }
+
+                // Layer.
+                ui.label(weak("Layer"));
+                let track_layers: Vec<LayerView> = doc
+                    .layout_view()
+                    .layers
+                    .into_iter()
+                    .filter(|l| l.kind == LayerKindView::Track)
+                    .collect();
+                let current = pieces[0].layer;
+                let same = pieces.iter().all(|p| p.layer == current);
+                let text = if same {
+                    track_layers
+                        .iter()
+                        .find(|l| l.id == current)
+                        .map_or("?", |l| l.name.as_str())
+                } else {
+                    "(mixed)"
+                };
+                let mut chosen = None;
+                egui::ComboBox::from_id_salt("piece_layer")
+                    .selected_text(text)
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for l in &track_layers {
+                            if ui.selectable_label(same && l.id == current, &l.name).clicked() {
+                                chosen = Some(l.id);
+                            }
+                        }
+                    });
+                if let Some(layer) = chosen {
+                    let r = doc.move_pieces_to_layer(&ids, layer);
+                    self.report(r);
+                }
+                ui.end_row();
+
+                // Block.
+                ui.label(weak("Block"));
+                let blocks = doc.layout_view().blocks;
+                let current = pieces[0].block;
+                let same = pieces.iter().all(|p| p.block == current);
+                let text = match (same, current) {
+                    (false, _) => "(mixed)".to_owned(),
+                    (true, None) => "(none)".to_owned(),
+                    (true, Some(b)) => blocks
+                        .iter()
+                        .find(|x| x.id == b)
+                        .map_or("?".into(), |x| x.name.clone()),
+                };
+                let mut chosen = None;
+                egui::ComboBox::from_id_salt("piece_block")
+                    .selected_text(text)
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(same && current.is_none(), "(none)").clicked() {
+                            chosen = Some(None);
+                        }
+                        for b in &blocks {
+                            if ui
+                                .selectable_label(same && current == Some(b.id), &b.name)
+                                .clicked()
+                            {
+                                chosen = Some(Some(b.id));
+                            }
+                        }
+                    });
+                if let Some(block) = chosen {
+                    let r = doc.set_pieces_block(&ids, block);
+                    self.report(r);
+                }
+                ui.end_row();
+
+                // Height.
+                ui.label(weak("Height"));
+                let fixed = pieces.iter().find_map(|p| p.height_mm);
+                ui.horizontal(|ui| {
+                    let mut is_fixed = fixed.is_some();
+                    if ui
+                        .checkbox(&mut is_fixed, "fixed")
+                        .on_hover_text("Hard-set the rail height; other track ramps to meet it")
+                        .changed()
+                    {
+                        let c = &pieces[0].connectors;
+                        let start = c.iter().map(|c| c.z).sum::<f64>() / c.len() as f64;
+                        let h = is_fixed.then_some((start * 2.0).round() / 2.0);
+                        let r = doc.set_piece_heights(&ids, h);
+                        self.report(r);
+                    }
+                    if let Some(mut h) = fixed
+                        && ui
+                            .add(
+                                egui::DragValue::new(&mut h)
+                                    .suffix(" mm")
+                                    .speed(0.5)
+                                    .range(-500.0..=1000.0),
+                            )
+                            .changed()
+                    {
+                        let r = doc.set_piece_heights(&ids, Some(h));
+                        self.report(r);
+                    }
+                });
+                ui.end_row();
+
+                if let [p] = pieces.as_slice() {
+                    ui.label(weak("Rail top"));
+                    let z: Vec<String> = p.connectors.iter().map(|c| format!("{:.1}", c.z)).collect();
+                    ui.label(format!("{} mm", z.join(" / ")));
+                    ui.end_row();
+                    ui.label(weak("Grade"));
+                    let max = doc.layout().height_rules.max_grade_percent;
+                    let text = format!("{:.2} %", p.grade_percent);
+                    if p.grade_percent > max + 1e-6 {
+                        ui.colored_label(theme::ERROR, text);
+                    } else {
+                        ui.label(text);
+                    }
+                    ui.end_row();
+                }
+            });
+    }
+
+    fn shape_properties(&mut self, ui: &mut egui::Ui, doc: &mut Document, id: u64) {
+        let Some(shape) = doc.layout_view().shapes.into_iter().find(|s| s.id == id) else {
+            return;
+        };
+        let mut style = ShapeStyle::default();
+        let mut geometry = None;
+        let mut layer = None;
+        let is_text = matches!(shape.geometry, ShapeGeometry::Text { .. });
+        egui::Grid::new("shape_props")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(weak("Shape"));
+                let kind = match shape.geometry {
+                    ShapeGeometry::Rect { .. } => "Rectangle",
+                    ShapeGeometry::Polygon { .. } => "Polygon",
+                    ShapeGeometry::Polyline { .. } => "Line",
+                    ShapeGeometry::Text { .. } => "Text",
+                };
+                ui.label(RichText::new(format!("{kind}  #{}", shape.id)).strong());
+                ui.end_row();
+
+                if let ShapeGeometry::Text { x, y, text, size } = &shape.geometry {
+                    ui.label(weak("Text"));
+                    let mut t = text.clone();
+                    if ui.text_edit_singleline(&mut t).changed() {
+                        geometry = Some(ShapeGeometry::Text {
+                            x: *x,
+                            y: *y,
+                            text: t,
+                            size: *size,
+                        });
+                    }
+                    ui.end_row();
+                    ui.label(weak("Size"));
+                    let mut s = size.unwrap_or(40.0);
+                    if ui
+                        .add(egui::DragValue::new(&mut s).suffix(" mm").range(1.0..=2000.0))
+                        .changed()
+                    {
+                        geometry = Some(ShapeGeometry::Text {
+                            x: *x,
+                            y: *y,
+                            text: text.clone(),
+                            size: Some(s),
+                        });
+                    }
+                    ui.end_row();
+                }
+
+                ui.label(weak(if is_text { "Colour" } else { "Line" }));
+                ui.horizontal(|ui| {
+                    let mut c = rgb(&shape.stroke);
+                    if color_swatch(ui, &mut c) {
+                        style.stroke = Some(hex(c));
+                    }
+                    if !is_text {
+                        let mut w = shape.stroke_width;
+                        if ui
+                            .add(egui::DragValue::new(&mut w).suffix(" mm").range(0.0..=100.0))
+                            .changed()
+                        {
+                            style.stroke_width = Some(w);
+                        }
+                    }
+                });
+                ui.end_row();
+
+                if matches!(
+                    shape.geometry,
+                    ShapeGeometry::Rect { .. } | ShapeGeometry::Polygon { .. }
+                ) {
+                    ui.label(weak("Fill"));
+                    ui.horizontal(|ui| {
+                        let mut filled = shape.fill.is_some();
+                        let mut c = shape.fill.as_deref().map_or([200, 170, 120], rgb);
+                        if ui.checkbox(&mut filled, "").changed() {
+                            style.fill = Some(if filled { hex(c) } else { "none".into() });
+                        }
+                        if filled && color_swatch(ui, &mut c) {
+                            style.fill = Some(hex(c));
+                        }
+                    });
+                    ui.end_row();
+                }
+
+                ui.label(weak("Layer"));
+                let layers: Vec<LayerView> = doc
+                    .layout_view()
+                    .layers
+                    .into_iter()
+                    .filter(|l| l.kind != LayerKindView::Track)
+                    .collect();
+                let current = layers
+                    .iter()
+                    .find(|l| l.id == shape.layer)
+                    .map_or("?", |l| l.name.as_str());
+                egui::ComboBox::from_id_salt("shape_layer")
+                    .selected_text(current)
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for l in &layers {
+                            if ui.selectable_label(l.id == shape.layer, &l.name).clicked() {
+                                layer = Some(l.id);
+                            }
+                        }
+                    });
+                ui.end_row();
+            });
+        let changed = geometry.is_some()
+            || layer.is_some()
+            || style.stroke.is_some()
+            || style.fill.is_some()
+            || style.stroke_width.is_some();
+        if changed {
+            let r = doc.update_shape(id, geometry.as_ref(), &style, layer);
+            self.report(r);
+        }
+    }
+
+    // --- Layers ------------------------------------------------------------------------
+
+    fn make_active(&mut self, id: u64, kind: LayerKindView) {
+        self.layer_sel = Some(id);
+        if kind == LayerKindView::Track {
+            self.active_track = Some(id);
+        } else {
+            self.active_drawing = Some(id);
+        }
+    }
+
+    fn layers(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
+        let layers = doc.layout_view().layers;
+        let default_track = doc.layout().default_track_layer().0;
+        let default_drawing = layers
+            .iter()
+            .find(|l| l.kind != LayerKindView::Track)
+            .map(|l| l.id);
+        let mut action: Option<Deferred> = None;
+
+        // Actions on the highlighted layer.
+        egui::Frame::NONE
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.menu_button(RichText::new("+ New layer").size(12.0), |ui| {
+                        for (kind, name) in [
+                            (LayerKindView::Above, "Above track (scenery, labels)"),
+                            (LayerKindView::Track, "Track"),
+                            (LayerKindView::Below, "Below track (benchwork)"),
+                        ] {
+                            if ui.button(name).clicked() {
+                                let n = layers.len() + 1;
+                                action = Some(Box::new(move |app, doc| {
+                                    let r = doc.create_layer(&format!("Layer {n}"), kind, None);
+                                    if let Some(l) = app.report(r) {
+                                        app.make_active(l.id, kind);
+                                        app.renaming = Some(Renaming::Layer(l.id, l.name));
+                                    }
+                                }));
+                            }
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let Some(id) = self.layer_sel else {
+                            ui.label(weak("Click a layer to draw on it").size(11.0));
+                            return;
+                        };
+                        if icons::small(
+                            ui,
+                            Icon::Trash,
+                            theme::TEXT,
+                            "Delete layer (contents move to another layer)",
+                        )
+                        .clicked()
+                        {
+                            let track = layers
+                                .iter()
+                                .find(|l| l.id == id)
+                                .map(|l| l.kind == LayerKindView::Track);
+                            let fallback = layers
+                                .iter()
+                                .find(|o| o.id != id && Some(o.kind == LayerKindView::Track) == track)
+                                .map(|o| o.id);
+                            action = Some(Box::new(move |app, doc| {
+                                let r = doc.delete_layer(id, fallback);
+                                app.report(r);
+                            }));
+                        }
+                        if icons::small(ui, Icon::Down, theme::TEXT, "Move down").clicked() {
+                            action = Some(Box::new(move |app, doc| {
+                                let r = doc.move_layer(id, false);
+                                app.report(r);
+                            }));
+                        }
+                        if icons::small(ui, Icon::Up, theme::TEXT, "Move up").clicked() {
+                            action = Some(Box::new(move |app, doc| {
+                                let r = doc.move_layer(id, true);
+                                app.report(r);
+                            }));
+                        }
+                    });
+                });
+            });
+
+        // Top of the list draws on top.
+        let mut section = None;
+        for l in layers.iter().rev() {
+            let id = l.id;
+            let group = match l.kind {
+                LayerKindView::Above => "ABOVE TRACK",
+                LayerKindView::Track => "TRACK",
+                LayerKindView::Below => "BELOW TRACK",
+            };
+            if section != Some(group) {
+                section = Some(group);
+                egui::Frame::NONE
+                    .inner_margin(Margin {
+                        left: 10,
+                        right: 8,
+                        top: 6,
+                        bottom: 2,
+                    })
+                    .show(ui, |ui| {
+                        ui.label(weak(group).size(10.0));
+                    });
+            }
+            let active = if l.kind == LayerKindView::Track {
+                self.active_track.unwrap_or(default_track) == id
+            } else {
+                self.active_drawing.or(default_drawing) == Some(id)
+            };
+            let row = list_row(ui, ("layer", id), active, |ui| {
+                let eye = if l.visible { Icon::Eye } else { Icon::EyeOff };
+                let eye_color = if l.visible { theme::TEXT } else { theme::TEXT_WEAK };
+                if icons::small(ui, eye, eye_color, "Show / hide").clicked() {
+                    let visible = !l.visible;
+                    action = Some(Box::new(move |app, doc| {
+                        let r = doc.update_layer(
+                            id,
+                            &LayerChanges {
+                                visible: Some(visible),
+                                ..Default::default()
+                            },
+                        );
+                        app.report(r);
+                    }));
+                }
+                let mut c = rgb(&l.color);
+                if color_swatch(ui, &mut c) {
+                    action = Some(Box::new(move |app, doc| {
+                        let r = doc.update_layer(
+                            id,
+                            &LayerChanges {
+                                color: Some(hex(c)),
+                                ..Default::default()
+                            },
+                        );
+                        app.report(r);
+                    }));
+                }
+                match &mut self.renaming {
+                    Some(Renaming::Layer(rid, name)) if *rid == id => {
+                        let edit = ui.add(egui::TextEdit::singleline(name).desired_width(120.0));
+                        edit.request_focus();
+                        if edit.lost_focus() {
+                            let name = name.clone();
+                            action = Some(Box::new(move |app, doc| {
+                                app.renaming = None;
+                                if !name.trim().is_empty() {
+                                    let r = doc.update_layer(
+                                        id,
+                                        &LayerChanges {
+                                            name: Some(name.trim().to_owned()),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    app.report(r);
+                                }
+                            }));
+                        }
+                    }
+                    _ => {
+                        let text = RichText::new(&l.name);
+                        let text = if active { text.color(Color32::WHITE) } else { text };
+                        let name = ui
+                            .add(egui::Label::new(text).sense(Sense::click()).selectable(false))
+                            .on_hover_text(format!(
+                                "{} · {} items{}\nDouble-click to rename",
+                                kind_label(l.kind),
+                                l.items,
+                                if active { " · new items go here" } else { "" }
+                            ));
+                        if name.double_clicked() {
+                            self.renaming = Some(Renaming::Layer(id, l.name.clone()));
+                        } else if name.clicked() {
+                            self.make_active(id, l.kind);
+                        }
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (lock, color) = if l.locked {
+                        (Icon::Lock, theme::WARN)
+                    } else {
+                        (Icon::Unlock, theme::TEXT_WEAK.gamma_multiply(0.7))
+                    };
+                    if icons::small(ui, lock, color, "Lock / unlock").clicked() {
+                        let locked = !l.locked;
+                        action = Some(Box::new(move |app, doc| {
+                            let r = doc.update_layer(
+                                id,
+                                &LayerChanges {
+                                    locked: Some(locked),
+                                    ..Default::default()
+                                },
+                            );
+                            app.report(r);
+                        }));
+                    }
+                    ui.label(weak(l.items.to_string()).size(11.0));
+                });
+            });
+            if row.clicked() {
+                self.make_active(id, l.kind);
+            }
+            let selection: Vec<u64> = self.sel.pieces.iter().copied().collect();
+            let selected_shapes: Vec<u64> = self.sel.shapes.iter().copied().collect();
+            let fallback = layers
+                .iter()
+                .find(|o| o.id != id && (o.kind == LayerKindView::Track) == (l.kind == LayerKindView::Track))
+                .map(|o| o.id);
+            let (name, kind) = (l.name.clone(), l.kind);
+            row.context_menu(|ui| {
+                if l.kind == LayerKindView::Track {
+                    if ui
+                        .add_enabled(
+                            !selection.is_empty(),
+                            egui::Button::new("Move selected pieces here"),
+                        )
+                        .clicked()
+                    {
+                        let pieces = selection.clone();
+                        action = Some(Box::new(move |app, doc| {
+                            let r = doc.move_pieces_to_layer(&pieces, id);
+                            app.report(r);
+                        }));
+                    }
+                } else if ui
+                    .add_enabled(
+                        !selected_shapes.is_empty(),
+                        egui::Button::new("Move selected shapes here"),
+                    )
+                    .clicked()
+                {
+                    let shapes = selected_shapes.clone();
+                    action = Some(Box::new(move |app, doc| {
+                        for s in shapes {
+                            let r = doc.update_shape(s, None, &ShapeStyle::default(), Some(id));
+                            if app.report(r).is_none() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                if ui.button("Draw new items here").clicked() {
+                    action = Some(Box::new(move |app, _| app.make_active(id, kind)));
+                }
+                ui.separator();
+                if ui.button("Rename").clicked() {
+                    let name = name.clone();
+                    action = Some(Box::new(move |app, _| {
+                        app.renaming = Some(Renaming::Layer(id, name))
+                    }));
+                }
+                if ui.button("Move up").clicked() {
+                    action = Some(Box::new(move |app, doc| {
+                        let r = doc.move_layer(id, true);
+                        app.report(r);
+                    }));
+                }
+                if ui.button("Move down").clicked() {
+                    action = Some(Box::new(move |app, doc| {
+                        let r = doc.move_layer(id, false);
+                        app.report(r);
+                    }));
+                }
+                ui.separator();
+                if ui.button("Delete layer").clicked() {
+                    action = Some(Box::new(move |app, doc| {
+                        let r = doc.delete_layer(id, fallback);
+                        app.report(r);
+                    }));
+                }
+            });
+        }
+        if let Some(a) = action {
+            a(self, doc);
+        }
+    }
+
+    // --- Blocks ------------------------------------------------------------------------
+
+    fn blocks(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
+        egui::Frame::NONE
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if icons::labeled(
+                        ui,
+                        Icon::Plus,
+                        "From selection",
+                        !self.sel.pieces.is_empty(),
+                        "Make a block of the selected pieces (B)",
+                    )
+                    .clicked()
+                    {
+                        self.block_from_selection(doc);
+                    }
+                });
+            });
+        let blocks = doc.layout_view().blocks;
+        if blocks.is_empty() {
+            padded(ui, |ui| {
+                ui.label(weak(
+                    "No blocks yet. Select the pieces of a track section and make a block of them; \
+                     leave turnouts out.",
+                ));
+            });
+            return;
+        }
+        let mut action: Option<Deferred> = None;
+        for b in &blocks {
+            let id = b.id;
+            let selected = !b.pieces.is_empty()
+                && self.sel.pieces.len() == b.pieces.len()
+                && b.pieces.iter().all(|p| self.sel.pieces.contains(p));
+            let row = list_row(ui, ("block", id), selected, |ui| {
+                let mut c = rgb(&b.color);
+                if color_swatch(ui, &mut c) {
+                    action = Some(Box::new(move |app, doc| {
+                        let r = doc.update_block(
+                            id,
+                            &BlockChanges {
+                                color: Some(hex(c)),
+                                ..Default::default()
+                            },
+                        );
+                        app.report(r);
+                    }));
+                }
+                match &mut self.renaming {
+                    Some(Renaming::Block(rid, name)) if *rid == id => {
+                        let edit = ui.add(egui::TextEdit::singleline(name).desired_width(120.0));
+                        edit.request_focus();
+                        if edit.lost_focus() {
+                            let name = name.clone();
+                            action = Some(Box::new(move |app, doc| {
+                                app.renaming = None;
+                                if !name.trim().is_empty() {
+                                    let r = doc.update_block(
+                                        id,
+                                        &BlockChanges {
+                                            name: Some(name.trim().to_owned()),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    app.report(r);
+                                }
+                            }));
+                        }
+                    }
+                    _ => {
+                        let name = ui
+                            .add(egui::Label::new(&b.name).sense(Sense::click()).selectable(false))
+                            .on_hover_text("Click to select its pieces, double-click to rename");
+                        if name.double_clicked() {
+                            self.renaming = Some(Renaming::Block(id, b.name.clone()));
+                        } else if name.clicked() {
+                            action = Some(select_block(b.pieces.clone()));
+                        }
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icons::small(
+                        ui,
+                        Icon::Trash,
+                        theme::TEXT_WEAK,
+                        "Delete block (keeps the track)",
+                    )
+                    .clicked()
+                    {
+                        action = Some(Box::new(move |app, doc| {
+                            let r = doc.delete_block(id);
+                            app.report(r);
+                        }));
+                    }
+                    ui.label(weak(format!("{} pc · {:.0} mm", b.pieces.len(), b.length_mm)).size(11.0));
+                });
+            });
+            if row.clicked() {
+                action = Some(select_block(b.pieces.clone()));
+            }
+            let selection: Vec<u64> = self.sel.pieces.iter().copied().collect();
+            row.context_menu(|ui| {
+                if ui.button("Select its pieces").clicked() {
+                    action = Some(select_block(b.pieces.clone()));
+                }
+                if ui
+                    .add_enabled(!selection.is_empty(), egui::Button::new("Add selected pieces"))
+                    .clicked()
+                {
+                    let pieces = selection.clone();
+                    action = Some(Box::new(move |app, doc| {
+                        let r = doc.set_pieces_block(&pieces, Some(id));
+                        app.report(r);
+                    }));
+                }
+                let inside: Vec<u64> = selection
+                    .iter()
+                    .copied()
+                    .filter(|p| b.pieces.contains(p))
+                    .collect();
+                if ui
+                    .add_enabled(!inside.is_empty(), egui::Button::new("Remove selected pieces"))
+                    .clicked()
+                {
+                    action = Some(Box::new(move |app, doc| {
+                        let r = doc.set_pieces_block(&inside, None);
+                        app.report(r);
+                    }));
+                }
+                ui.separator();
+                if ui.button("Rename").clicked() {
+                    let name = b.name.clone();
+                    action = Some(Box::new(move |app, _| {
+                        app.renaming = Some(Renaming::Block(id, name))
+                    }));
+                }
+                if ui.button("Delete block").clicked() {
+                    action = Some(Box::new(move |app, doc| {
+                        let r = doc.delete_block(id);
+                        app.report(r);
+                    }));
+                }
+            });
+        }
+        if let Some(a) = action {
+            a(self, doc);
+        }
+    }
+
+    // --- Heights -------------------------------------------------------------------------
+
+    fn heights(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
+        let rules = doc.layout_view().height_rules;
+        let (mut grade, mut clearance) = (rules.max_grade_percent, rules.min_clearance_mm);
+        egui::Grid::new("rules")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(weak("Max grade"));
+                let a = ui.add(
+                    egui::DragValue::new(&mut grade)
+                        .suffix(" %")
+                        .speed(0.1)
+                        .range(0.0..=20.0),
+                );
+                ui.end_row();
+                ui.label(weak("Clearance"));
+                let b = ui.add(
+                    egui::DragValue::new(&mut clearance)
+                        .suffix(" mm")
+                        .speed(1.0)
+                        .range(0.0..=500.0),
+                );
+                ui.end_row();
+                ui.label(weak("Labels"));
+                ui.checkbox(&mut self.canvas.show_heights, "show on canvas (H)");
+                ui.end_row();
+                if a.changed() || b.changed() {
+                    doc.set_height_rules(Some(grade), Some(clearance));
+                }
+            });
+        let (lo, hi) = doc.heights().range();
+        ui.add_space(4.0);
+        ui.label(weak(format!(
+            "Track runs from {lo:.1} to {hi:.1} mm. Fix heights in Properties; the rest follows."
+        )));
+        ui.add_space(6.0);
+        let conflicts = doc.layout_view().conflicts;
+        if conflicts.is_empty() {
+            ui.label(RichText::new("No height conflicts").color(theme::OK));
+            return;
+        }
+        for c in conflicts {
+            let text = RichText::new(&c.message).color(theme::ERROR);
+            if ui
+                .add(egui::Label::new(text).sense(Sense::click()))
+                .on_hover_text("Click to select the pieces")
+                .clicked()
+            {
+                self.sel = Selection {
+                    pieces: c.pieces.iter().copied().collect(),
+                    ..Default::default()
+                };
+                self.canvas.show_heights = true;
+            }
+            ui.add_space(2.0);
+        }
+    }
+}
+
+fn select_block(pieces: Vec<u64>) -> Deferred {
+    Box::new(move |app, _doc| {
+        app.sel = Selection {
+            pieces: pieces.into_iter().collect(),
+            ..Default::default()
+        };
+        if app.canvas.color_mode == ColorMode::Layer {
+            app.canvas.color_mode = ColorMode::Block;
+        }
+    })
+}
+
+fn padded(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE.inner_margin(Margin::same(10)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        content(ui);
+    });
+}
+
+fn parts_list(ui: &mut egui::Ui, doc: &Document) {
+    let parts = doc.parts_list();
+    if parts.is_empty() {
+        ui.label(weak("No track yet."));
+        return;
+    }
+    egui::Grid::new("parts")
+        .striped(true)
+        .num_columns(3)
+        .spacing([10.0, 4.0])
+        .show(ui, |ui| {
+            ui.label(weak("Article"));
+            ui.label(weak("Name"));
+            ui.label(weak("Qty"));
+            ui.end_row();
+            for p in &parts {
+                ui.label(RichText::new(&p.article).monospace())
+                    .on_hover_text(&p.system);
+                ui.label(&p.name);
+                ui.label(p.count.to_string());
+                ui.end_row();
+            }
+            ui.label("");
+            ui.label(RichText::new("Total").strong());
+            ui.label(RichText::new(parts.iter().map(|p| p.count).sum::<usize>().to_string()).strong());
+            ui.end_row();
+        });
+}

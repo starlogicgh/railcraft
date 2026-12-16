@@ -1,0 +1,578 @@
+//! RailCraft's built-in MCP server.
+//!
+//! Every tool is a thin wrapper over an operation on
+//! [`railcraft_document::Document`], the same operations the GUI uses, so an
+//! agent can do what a human can. The server runs inside the desktop app over
+//! Streamable HTTP (agent and human share the live layout), or headless over
+//! stdio.
+
+use railcraft_document::{
+    BlockChanges, BlockView, DeleteResult, Document, EndRef, HeightRulesView, LayerChanges, LayerKindView,
+    LayerView, LayoutView, OpError, PartLine, PieceInfo, PieceView, Placement, ShapeGeometry, ShapeStyle,
+    ShapeView, SharedDocument, SystemInfo,
+};
+use rmcp::{
+    Json, ServerHandler, ServiceExt,
+    handler::server::wrapper::Parameters,
+    model::{Implementation, ServerCapabilities, ServerConfig},
+    schemars::{self, JsonSchema},
+    tool, tool_handler, tool_router,
+    transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+
+pub use railcraft_document;
+
+/// Default port for the server inside the desktop app.
+pub const DEFAULT_PORT: u16 = 7420;
+
+const INSTRUCTIONS: &str = "\
+RailCraft is a model railroad layout designer (and later train controller). \
+Coordinates are millimetres with y up; angles are degrees counter-clockwise from +x; \
+colours are \"#rrggbb\". \
+Build track by joining pieces at their connectors: list_track_systems, then list_pieces \
+to choose articles, then add_piece. The first piece needs no placement; every later \
+piece is attached to an open end (get_layout lists them under open_ends) or given a \
+position. Curves turn left as added; use flip_piece (or attach_by) to turn right. \
+For turnouts, connector 0 is the points and connectors 1.. are the route ends. \
+Layers: track pieces go on track layers; drawings (add_shape) go on below-track layers \
+(benchwork, walls) or above-track layers (scenery, labels). Locked layers refuse edits. \
+Blocks group track pieces into sections for train control. \
+Heights: set_piece_heights hard-sets a piece's rail-top height; all other pieces get theirs \
+from the track around them (even ramps between hard-set pieces, level beyond them). \
+get_layout lists height conflicts (too steep, steps, too little clearance) to fix. \
+The human user sees every change live in the RailCraft window.";
+
+/// Called after every change, e.g. to make the GUI redraw.
+pub type OnChange = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+pub struct RailCraftServer {
+    doc: SharedDocument,
+    on_change: Option<OnChange>,
+}
+
+// --- Tool parameters ------------------------------------------------------------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListPiecesParams {
+    /// Track system id from list_track_systems, e.g. "marklin-c".
+    pub system: String,
+    /// Optional filter: straight, curve, turnout or crossing.
+    pub category: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddPieceParams {
+    /// Track system id, e.g. "marklin-c".
+    pub system: String,
+    /// Article number from list_pieces, e.g. "24611".
+    pub article: String,
+    /// Open end to join the new piece to (from get_layout's open_ends).
+    /// Leave out to use `position`, or for the first piece of an empty layout.
+    pub attach_to: Option<EndRef>,
+    /// Which connector of the new piece joins `attach_to` (default 0).
+    /// Joining a curve by connector 1 makes it turn the other way; joining a
+    /// turnout by connector 1 or 2 enters it from the frog end.
+    pub attach_by: Option<usize>,
+    /// Free placement instead of attaching: where connector `attach_by` goes
+    /// and which way the piece runs from there.
+    pub position: Option<Placement>,
+    /// Track layer id (default: the first track layer).
+    pub layer: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PieceParams {
+    /// Piece id from get_layout.
+    pub piece: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PiecesParams {
+    /// Piece ids from get_layout.
+    pub pieces: Vec<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct HeightParams {
+    /// Piece ids from get_layout.
+    pub pieces: Vec<u64>,
+    /// Rail-top height in mm to hard-set, or null to let RailCraft calculate
+    /// it from the surrounding track again.
+    pub height_mm: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct HeightRulesParams {
+    /// Steepest allowed grade, percent (default 3).
+    pub max_grade_percent: Option<f64>,
+    /// Least vertical distance between crossing tracks, mm (default 80).
+    pub min_clearance_mm: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateLayerParams {
+    pub name: String,
+    /// track for track pieces; below for benchwork/walls; above for scenery/labels.
+    pub kind: LayerKindView,
+    /// "#rrggbb" (default: picked from a palette).
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateLayerParams {
+    /// Layer id from get_layout.
+    pub layer: u64,
+    #[serde(flatten)]
+    pub changes: LayerChanges,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteLayerParams {
+    /// Layer id from get_layout.
+    pub layer: u64,
+    /// Layer to move the contents to, if the layer is not empty.
+    pub move_to: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    /// Drawn later, on top of the layers of its kind.
+    Up,
+    /// Drawn earlier, below the layers of its kind.
+    Down,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MoveLayerParams {
+    /// Layer id from get_layout.
+    pub layer: u64,
+    pub direction: Direction,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MoveToLayerParams {
+    /// Piece ids from get_layout.
+    pub pieces: Vec<u64>,
+    /// Track layer id.
+    pub layer: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateBlockParams {
+    /// Block name (default "Block N").
+    pub name: Option<String>,
+    /// Pieces in the block; they leave any block they were in.
+    pub pieces: Vec<u64>,
+    /// "#rrggbb" (default: an unused palette colour).
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateBlockParams {
+    /// Block id from get_layout.
+    pub block: u64,
+    #[serde(flatten)]
+    pub changes: BlockChanges,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BlockParams {
+    /// Block id from get_layout.
+    pub block: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetBlockParams {
+    /// Piece ids from get_layout.
+    pub pieces: Vec<u64>,
+    /// Block id, or null to take the pieces out of their block.
+    pub block: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddShapeParams {
+    /// Below- or above-track layer id (default: the first such layer).
+    pub layer: Option<u64>,
+    pub geometry: ShapeGeometry,
+    #[serde(flatten)]
+    pub style: ShapeStyle,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateShapeParams {
+    /// Shape id from get_layout.
+    pub shape: u64,
+    /// New geometry, if it changes.
+    pub geometry: Option<ShapeGeometry>,
+    /// Move to another below- or above-track layer.
+    pub layer: Option<u64>,
+    #[serde(flatten)]
+    pub style: ShapeStyle,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ShapesParams {
+    /// Shape ids from get_layout.
+    pub shapes: Vec<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NewLayoutParams {
+    /// Name of the new layout.
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SaveParams {
+    /// File to save to (.railcraft). Leave out to save to the current file.
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OpenParams {
+    /// File to open (.railcraft).
+    pub path: String,
+}
+
+// --- Tool results -------------------------------------------------------------------
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SystemList {
+    pub systems: Vec<SystemInfo>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PieceList {
+    pub pieces: Vec<PieceInfo>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Parts {
+    pub parts: Vec<PartLine>,
+    pub total_pieces: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PiecesResult {
+    pub pieces: Vec<PieceView>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Saved {
+    pub path: String,
+}
+
+type ToolResult<T> = Result<Json<T>, String>;
+
+// --- Tools ------------------------------------------------------------------------
+
+#[tool_router]
+impl RailCraftServer {
+    pub fn new(doc: SharedDocument, on_change: Option<OnChange>) -> Self {
+        Self { doc, on_change }
+    }
+
+    /// Run `f` on the document. `changes` marks operations that edit it.
+    fn with_doc<T>(
+        &self,
+        changes: bool,
+        f: impl FnOnce(&mut Document) -> Result<T, OpError>,
+    ) -> Result<T, String> {
+        let result = {
+            let mut doc = self.doc.lock().map_err(|_| "document lock poisoned".to_owned())?;
+            f(&mut doc).map_err(|e| e.to_string())
+        };
+        if changes
+            && result.is_ok()
+            && let Some(cb) = &self.on_change
+        {
+            cb();
+        }
+        result
+    }
+
+    fn edit<T>(&self, f: impl FnOnce(&mut Document) -> Result<T, OpError>) -> ToolResult<T> {
+        self.with_doc(true, f).map(Json)
+    }
+
+    fn done(
+        &self,
+        f: impl FnOnce(&mut Document) -> Result<(), OpError>,
+        message: String,
+    ) -> Result<String, String> {
+        self.with_doc(true, f).map(|()| message)
+    }
+
+    // --- Catalog and reading ---
+
+    #[tool(
+        description = "List the track systems (e.g. Märklin C, Märklin K) with their ids.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_track_systems(&self) -> ToolResult<SystemList> {
+        self.with_doc(false, |d| {
+            Ok(SystemList {
+                systems: d.list_track_systems(),
+            })
+        })
+        .map(Json)
+    }
+
+    #[tool(
+        description = "List the pieces of a track system: article numbers, names, shapes and connector counts.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_pieces(&self, Parameters(p): Parameters<ListPiecesParams>) -> ToolResult<PieceList> {
+        self.with_doc(false, |d| {
+            Ok(PieceList {
+                pieces: d.list_pieces(&p.system, p.category.as_deref())?,
+            })
+        })
+        .map(Json)
+    }
+
+    #[tool(
+        description = "Get the whole layout: layers, blocks, pieces (position, layer, block, heights, grade, connectors and what each is joined to), open ends, shapes, height rules and height conflicts.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_layout(&self) -> ToolResult<LayoutView> {
+        self.with_doc(false, |d| Ok(d.layout_view())).map(Json)
+    }
+
+    #[tool(
+        description = "Parts list: how many of each track article the layout uses.",
+        annotations(read_only_hint = true)
+    )]
+    async fn parts_list(&self) -> ToolResult<Parts> {
+        self.with_doc(false, |d| {
+            let parts = d.parts_list();
+            let total_pieces = parts.iter().map(|p| p.count).sum();
+            Ok(Parts { parts, total_pieces })
+        })
+        .map(Json)
+    }
+
+    // --- Track ---
+
+    #[tool(
+        description = "Add a track piece: join it to an open end (attach_to), or place it freely (position). The first piece of an empty layout needs neither. Returns the new piece."
+    )]
+    async fn add_piece(&self, Parameters(p): Parameters<AddPieceParams>) -> ToolResult<PieceView> {
+        self.edit(|d| {
+            d.add_piece(
+                &p.system,
+                &p.article,
+                p.attach_to,
+                p.attach_by,
+                p.position,
+                p.layer,
+            )
+        })
+    }
+
+    #[tool(
+        description = "Delete track pieces. Returns the ends of remaining pieces that became open (to continue building from there).",
+        annotations(destructive_hint = true)
+    )]
+    async fn delete_pieces(&self, Parameters(p): Parameters<PiecesParams>) -> ToolResult<DeleteResult> {
+        self.edit(|d| d.delete_pieces(&p.pieces))
+    }
+
+    #[tool(
+        description = "Lay a piece the other way round where it is: swaps a curve between left and right, cycles a turnout through its ends."
+    )]
+    async fn flip_piece(&self, Parameters(p): Parameters<PieceParams>) -> ToolResult<PieceView> {
+        self.edit(|d| d.flip_piece(p.piece))
+    }
+
+    #[tool(
+        description = "Hard-set the rail-top height (mm) of pieces, or clear it (null) so it is calculated from the surrounding track. Other pieces adjust: even ramps between hard-set pieces, level beyond them. Returns the pieces with their new heights and grades."
+    )]
+    async fn set_piece_heights(&self, Parameters(p): Parameters<HeightParams>) -> ToolResult<PiecesResult> {
+        self.edit(|d| {
+            d.set_piece_heights(&p.pieces, p.height_mm)
+                .map(|pieces| PiecesResult { pieces })
+        })
+    }
+
+    #[tool(
+        description = "Set the limits for the height checks: maximum grade and minimum clearance between crossing tracks."
+    )]
+    async fn set_height_rules(
+        &self,
+        Parameters(p): Parameters<HeightRulesParams>,
+    ) -> ToolResult<HeightRulesView> {
+        self.edit(|d| Ok(d.set_height_rules(p.max_grade_percent, p.min_clearance_mm)))
+    }
+
+    // --- Layers ---
+
+    #[tool(
+        description = "Create a layer: a track layer, or a drawing layer below the track (benchwork) or above it (scenery)."
+    )]
+    async fn create_layer(&self, Parameters(p): Parameters<CreateLayerParams>) -> ToolResult<LayerView> {
+        self.edit(|d| d.create_layer(&p.name, p.kind, p.color.as_deref()))
+    }
+
+    #[tool(description = "Rename a layer, change its colour, show or hide it, lock or unlock it.")]
+    async fn update_layer(&self, Parameters(p): Parameters<UpdateLayerParams>) -> ToolResult<LayerView> {
+        self.edit(|d| d.update_layer(p.layer, &p.changes))
+    }
+
+    #[tool(
+        description = "Delete a layer. If it holds pieces or shapes, move_to names the layer that receives them.",
+        annotations(destructive_hint = true)
+    )]
+    async fn delete_layer(&self, Parameters(p): Parameters<DeleteLayerParams>) -> Result<String, String> {
+        self.done(
+            |d| d.delete_layer(p.layer, p.move_to),
+            format!("Deleted layer {}.", p.layer),
+        )
+    }
+
+    #[tool(description = "Move a layer up or down in drawing order among layers of its kind.")]
+    async fn move_layer(&self, Parameters(p): Parameters<MoveLayerParams>) -> Result<String, String> {
+        let up = matches!(p.direction, Direction::Up);
+        self.done(|d| d.move_layer(p.layer, up), format!("Moved layer {}.", p.layer))
+    }
+
+    #[tool(description = "Move track pieces to another track layer.")]
+    async fn move_pieces_to_layer(
+        &self,
+        Parameters(p): Parameters<MoveToLayerParams>,
+    ) -> Result<String, String> {
+        let n = p.pieces.len();
+        self.done(
+            |d| d.move_pieces_to_layer(&p.pieces, p.layer),
+            format!("Moved {n} piece(s) to layer {}.", p.layer),
+        )
+    }
+
+    // --- Blocks ---
+
+    #[tool(description = "Create a block (a track section for train control) from pieces.")]
+    async fn create_block(&self, Parameters(p): Parameters<CreateBlockParams>) -> ToolResult<BlockView> {
+        self.edit(|d| d.create_block(p.name.as_deref(), &p.pieces, p.color.as_deref()))
+    }
+
+    #[tool(description = "Rename a block or change its colour.")]
+    async fn update_block(&self, Parameters(p): Parameters<UpdateBlockParams>) -> ToolResult<BlockView> {
+        self.edit(|d| d.update_block(p.block, &p.changes))
+    }
+
+    #[tool(
+        description = "Delete a block. Its pieces stay on the layout, outside any block.",
+        annotations(destructive_hint = true)
+    )]
+    async fn delete_block(&self, Parameters(p): Parameters<BlockParams>) -> Result<String, String> {
+        self.done(|d| d.delete_block(p.block), format!("Deleted block {}.", p.block))
+    }
+
+    #[tool(description = "Put pieces into a block, or take them out of their block (block = null).")]
+    async fn set_pieces_block(&self, Parameters(p): Parameters<SetBlockParams>) -> Result<String, String> {
+        let n = p.pieces.len();
+        self.done(
+            |d| d.set_pieces_block(&p.pieces, p.block),
+            format!("Updated the block of {n} piece(s)."),
+        )
+    }
+
+    // --- Shapes ---
+
+    #[tool(
+        description = "Draw a shape (rect, polygon, polyline or text) on a below-track layer (benchwork, walls) or an above-track layer (scenery, labels)."
+    )]
+    async fn add_shape(&self, Parameters(p): Parameters<AddShapeParams>) -> ToolResult<ShapeView> {
+        self.edit(|d| d.add_shape(p.layer, &p.geometry, &p.style))
+    }
+
+    #[tool(description = "Change a shape's geometry, colours, line width or layer.")]
+    async fn update_shape(&self, Parameters(p): Parameters<UpdateShapeParams>) -> ToolResult<ShapeView> {
+        self.edit(|d| d.update_shape(p.shape, p.geometry.as_ref(), &p.style, p.layer))
+    }
+
+    #[tool(description = "Delete shapes.", annotations(destructive_hint = true))]
+    async fn delete_shapes(&self, Parameters(p): Parameters<ShapesParams>) -> Result<String, String> {
+        let n = p.shapes.len();
+        self.done(|d| d.delete_shapes(&p.shapes), format!("Deleted {n} shape(s)."))
+    }
+
+    // --- Layout and files ---
+
+    #[tool(
+        description = "Start a new, empty layout. Unsaved changes to the current layout are lost.",
+        annotations(destructive_hint = true)
+    )]
+    async fn new_layout(&self, Parameters(p): Parameters<NewLayoutParams>) -> Result<String, String> {
+        self.done(
+            |d| {
+                d.new_layout(&p.name);
+                Ok(())
+            },
+            format!("Started new layout '{}'.", p.name),
+        )
+    }
+
+    #[tool(description = "Save the layout to a .railcraft file.")]
+    async fn save_layout(&self, Parameters(p): Parameters<SaveParams>) -> ToolResult<Saved> {
+        self.edit(|d| {
+            d.save(p.path.as_deref().map(Path::new))
+                .map(|path| Saved { path })
+        })
+    }
+
+    #[tool(
+        description = "Open a .railcraft file, replacing the current layout. Unsaved changes are lost.",
+        annotations(destructive_hint = true)
+    )]
+    async fn open_layout(&self, Parameters(p): Parameters<OpenParams>) -> ToolResult<LayoutView> {
+        self.edit(|d| d.open(Path::new(&p.path)))
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for RailCraftServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(
+                Implementation::new("railcraft", env!("CARGO_PKG_VERSION")).with_title("RailCraft"),
+            )
+            .with_instructions(INSTRUCTIONS)
+    }
+}
+
+// --- Transports ---------------------------------------------------------------------
+
+/// Serve over stdio until the client disconnects (headless use).
+pub async fn serve_stdio(server: RailCraftServer) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let running = server.serve(rmcp::transport::stdio()).await?;
+    running.waiting().await?;
+    Ok(())
+}
+
+/// Serve Streamable HTTP at `http://<addr>/mcp` until the process ends.
+/// Binds first and returns the bound address through `ready`, so callers
+/// can report the real port (useful with port 0).
+pub async fn serve_http(
+    server: RailCraftServer,
+    addr: SocketAddr,
+    ready: impl FnOnce(SocketAddr),
+) -> std::io::Result<()> {
+    let service = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+    let router = axum::Router::new().nest_service("/mcp", service);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    ready(listener.local_addr()?);
+    axum::serve(listener, router).await
+}

@@ -100,6 +100,7 @@ impl TrackSystem {
 const BUILTIN: &[&str] = &[
     include_str!("../data/marklin-c.json"),
     include_str!("../data/marklin-k.json"),
+    include_str!("../data/marklin-m.json"),
     include_str!("../data/generic-h0.json"),
 ];
 
@@ -274,6 +275,27 @@ mod tests {
     fn marklin_k_parallel_spacing_is_64_6() {
         let k = system("marklin-k");
         assert!((parallel_spacing(&k, "2262", "2232") - 64.6).abs() < 0.2);
+    }
+
+    #[test]
+    fn marklin_m_parallel_spacings() {
+        let m = system("marklin-m");
+        // Standard turnout with an R1 counter-curve: Märklin publishes 96.4 mm.
+        assert!((parallel_spacing(&m, "5118", "5100") - 96.4).abs() < 0.2);
+        // R2 turnout with its 24°17′ counter-curve: 77.4 mm, the R2 − R1 spacing.
+        assert!((parallel_spacing(&m, "5203", "5206") - 77.4).abs() < 0.2);
+    }
+
+    #[test]
+    fn marklin_m_r1_circle_closes() {
+        let m = system("marklin-m");
+        let total: f64 = (0..12)
+            .map(|_| match piece(&m, "5100") {
+                PieceGeometry::Curve { angle, .. } => angle,
+                _ => panic!("5100 is a curve"),
+            })
+            .sum();
+        assert!((total - std::f64::consts::TAU).abs() < 1e-9);
     }
 
     #[test]

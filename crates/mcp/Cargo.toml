@@ -1,0 +1,22 @@
+[package]
+name = "railcraft-mcp"
+description = "RailCraft's built-in MCP server: agents design layouts (and later run trains)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+railcraft-document.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+tokio.workspace = true
+axum.workspace = true
+
+[dev-dependencies]
+rmcp = { workspace = true, features = ["client"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true
