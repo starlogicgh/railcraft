@@ -11,7 +11,7 @@ use railcraft_catalog::Category;
 use railcraft_core::{BenchPartKind, BenchStyle, Color, TrackSupport, TrackbedMode};
 use railcraft_document::{
     AccessoryProtocol, BenchworkChanges, BlockChanges, DEFAULT_SWITCH_TIME_MS, Document, LayerChanges,
-    LayerKindView, LayerView, PieceView, ShapeGeometry, ShapeStyle, SwitchControl, SwitchView,
+    LayerKindView, LayerView, PieceView, ShapeGeometry, ShapeStyle, SwitchChanges, SwitchControl, SwitchView,
 };
 
 /// A change chosen inside a row, applied after the row is drawn.
@@ -119,6 +119,69 @@ fn tab_strip(ui: &mut egui::Ui, titles: &[&str], current: usize) -> (Option<usiz
 /// A full-width list row. The row's own click area is registered before
 /// its content, so buttons inside the row (eye, lock, swatch, name) sit on
 /// top and get their clicks; clicks elsewhere on the row go to the row.
+/// A text field that commits when it loses focus (Enter or clicking
+/// away): returns the new text then, if it changed. While it is being
+/// edited the draft is kept, so changes from elsewhere don't overwrite it.
+pub(crate) fn edit_text(
+    ui: &mut egui::Ui,
+    key: &str,
+    current: &str,
+    hint: &str,
+    width: f32,
+) -> Option<String> {
+    let id = ui.scope_id().with(("edit_text", key));
+    let mut draft: String = ui
+        .data(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| current.to_owned());
+    let r = ui.add(
+        egui::TextEdit::singleline(&mut draft)
+            .id(id.with("field"))
+            .hint_text(hint)
+            .desired_width(width),
+    );
+    if r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, draft.clone()));
+    }
+    if r.lost_focus() {
+        ui.data_mut(|d| d.remove::<String>(id));
+        if draft.trim() != current {
+            return Some(draft.trim().to_owned());
+        }
+    }
+    None
+}
+
+/// Pick an area (or none): returns the area id picked, 0 for none.
+pub(crate) fn area_picker(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    current: Option<u64>,
+    areas: &[railcraft_document::AreaView],
+    width: f32,
+) -> Option<u64> {
+    let text = current
+        .and_then(|a| areas.iter().find(|x| x.id == a))
+        .map_or("no area".to_owned(), |a| a.name.clone());
+    let mut picked = None;
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(text)
+        .width(width)
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(current.is_none(), "no area").clicked() {
+                picked = Some(0);
+            }
+            for a in areas {
+                if ui
+                    .selectable_label(current == Some(a.id), format!("{} ({})", a.name, a.code))
+                    .clicked()
+                {
+                    picked = Some(a.id);
+                }
+            }
+        });
+    picked.filter(|p| Some(*p) != current && !(*p == 0 && current.is_none()))
+}
+
 fn list_row(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
@@ -301,6 +364,7 @@ impl RailCraftApp {
                 Pane::Benchwork => padded(ui, |ui| self.benchwork(ui, doc)),
                 Pane::Layers => self.layers(ui, doc),
                 Pane::Blocks => self.blocks(ui, doc),
+                Pane::Turnouts => self.turnouts(ui, doc),
                 Pane::Parts => padded(ui, |ui| parts_list(ui, doc)),
             });
     }
@@ -513,6 +577,41 @@ impl RailCraftApp {
     /// Decoder settings of a turnout or slip: protocol, address(es),
     /// inverted, switching time.
     fn switch_rows(&mut self, ui: &mut egui::Ui, doc: &mut Document, id: u64, sw: &SwitchView) {
+        ui.label(weak("Name"))
+            .on_hover_text("A logical name, unique on the layout, e.g. SS1-3");
+        if let Some(name) = edit_text(
+            ui,
+            &format!("switch_name_{id}"),
+            sw.name.as_deref().unwrap_or(""),
+            "e.g. SS1-3",
+            150.0,
+        ) {
+            let r = doc.update_switch(
+                id,
+                &SwitchChanges {
+                    name: Some(name),
+                    area: None,
+                },
+            );
+            self.report(r);
+        }
+        ui.end_row();
+
+        ui.label(weak("Area"))
+            .on_hover_text("The part of the layout it belongs to: a station, shadow station, junction");
+        let areas = doc.layout_view().areas;
+        if let Some(area) = area_picker(ui, "switch_area", sw.area, &areas, 150.0) {
+            let r = doc.update_switch(
+                id,
+                &SwitchChanges {
+                    name: None,
+                    area: Some(area),
+                },
+            );
+            self.report(r);
+        }
+        ui.end_row();
+
         ui.label(weak("Positions"));
         ui.label(sw.positions.join(", "));
         ui.end_row();
@@ -1035,7 +1134,8 @@ impl RailCraftApp {
                     }
                 });
             });
-        let blocks = doc.layout_view().blocks;
+        let view = doc.layout_view();
+        let (blocks, areas) = (view.blocks, view.areas);
         if blocks.is_empty() {
             padded(ui, |ui| {
                 ui.label(weak(
@@ -1111,6 +1211,18 @@ impl RailCraftApp {
                             app.report(r);
                         }));
                     }
+                    if let Some(area) = area_picker(ui, ("block_area", id), b.area, &areas, 90.0) {
+                        action = Some(Box::new(move |app, doc| {
+                            let r = doc.update_block(
+                                id,
+                                &BlockChanges {
+                                    area: Some(area),
+                                    ..Default::default()
+                                },
+                            );
+                            app.report(r);
+                        }));
+                    }
                     ui.label(weak(format!("{} pc · {:.0} mm", b.pieces.len(), b.length_mm)).size(11.0));
                 });
             });
@@ -1167,6 +1279,235 @@ impl RailCraftApp {
     }
 
     // --- Heights -------------------------------------------------------------------------
+
+    /// Areas (stations, shadow stations, junctions) and the turnouts in
+    /// them, with their names. Grouping and naming can be worked out from
+    /// the track.
+    fn turnouts(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
+        let view = doc.layout_view();
+        let switches: Vec<&PieceView> = view.pieces.iter().filter(|p| p.switch.is_some()).collect();
+        let rename_id = ui.scope_id().with("rename_all");
+        let mut rename_all = ui.data(|d| d.get_temp::<bool>(rename_id)).unwrap_or(false);
+        padded(ui, |ui| {
+            ui.label(weak(
+                "An area is a part of the layout: a station, a shadow station, the line. \
+                 Its blocks and turnouts are listed under it.",
+            ));
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Group from track")
+                    .on_hover_text(
+                        "Make areas from the track: turnouts between the same station tracks (blocks) \
+                         form one area, named after the tracks. Turnouts already in an area stay there.",
+                    )
+                    .clicked()
+                {
+                    let areas = doc.group_switches(false);
+                    self.message = Some(if areas.is_empty() {
+                        "Every turnout is in an area already.".into()
+                    } else {
+                        format!(
+                            "Grouped turnouts into {}.",
+                            areas
+                                .iter()
+                                .map(|a| a.name.clone())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    });
+                }
+                if ui
+                    .button("Name automatically")
+                    .on_hover_text("Area code and number, left to right: SS1-1, SS1-2; W1 outside an area")
+                    .clicked()
+                {
+                    let n = doc.name_switches(rename_all).len();
+                    self.message = Some(format!("Named {n} turnout(s)."));
+                }
+            });
+            if ui
+                .checkbox(&mut rename_all, "also rename named turnouts")
+                .changed()
+            {
+                ui.data_mut(|d| d.insert_temp(rename_id, rename_all));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(weak("New area"));
+                if let Some(name) = edit_text(ui, "new_area", "", "e.g. Shadow station 1", 160.0)
+                    && !name.is_empty()
+                {
+                    let r = doc.create_area(&name, None);
+                    self.report(r);
+                }
+            });
+        });
+        let mut groups: Vec<(Option<&railcraft_document::AreaView>, Vec<&PieceView>)> = view
+            .areas
+            .iter()
+            .map(|a| {
+                let mut list: Vec<&PieceView> = a
+                    .switches
+                    .iter()
+                    .filter_map(|id| switches.iter().copied().find(|p| p.id == *id))
+                    .collect();
+                list.dedup_by_key(|p| p.id);
+                (Some(a), list)
+            })
+            .collect();
+        let loose: Vec<&PieceView> = switches
+            .iter()
+            .copied()
+            .filter(|p| p.switch.as_ref().is_some_and(|s| s.area.is_none()))
+            .collect();
+        let loose_blocks = view.blocks.iter().any(|b| b.area.is_none());
+        if !loose.is_empty() || loose_blocks {
+            groups.push((None, loose));
+        }
+        for (area, list) in groups {
+            padded(ui, |ui| {
+                ui.add_space(4.0);
+                match area {
+                    Some(a) => {
+                        ui.horizontal(|ui| {
+                            if let Some(name) =
+                                edit_text(ui, &format!("area_name_{}", a.id), &a.name, "name", 130.0)
+                            {
+                                let r = doc.update_area(a.id, Some(&name), None);
+                                self.report(r);
+                            }
+                            if let Some(code) =
+                                edit_text(ui, &format!("area_code_{}", a.id), &a.code, "code", 44.0)
+                            {
+                                let r = doc.update_area(a.id, None, Some(&code));
+                                self.report(r);
+                            }
+                            if icons::small(
+                                ui,
+                                Icon::Trash,
+                                theme::text_weak(),
+                                "Delete the area (its turnouts stay)",
+                            )
+                            .clicked()
+                            {
+                                let r = doc.delete_area(a.id);
+                                self.report(r);
+                            }
+                        });
+                    }
+                    None => {
+                        ui.label(RichText::new("Not in an area").strong());
+                    }
+                }
+                self.area_blocks(ui, doc, area.map(|a| a.id), &view.blocks);
+                if !list.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(weak("Turnouts").size(11.0));
+                    });
+                }
+                for p in list {
+                    let sw = p.switch.as_ref().expect("switches only");
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        if let Some(name) = edit_text(
+                            ui,
+                            &format!("switch_list_name_{}", p.id),
+                            sw.name.as_deref().unwrap_or(""),
+                            &format!("#{}", p.id),
+                            90.0,
+                        ) {
+                            let r = doc.update_switch(
+                                p.id,
+                                &SwitchChanges {
+                                    name: Some(name),
+                                    area: None,
+                                },
+                            );
+                            self.report(r);
+                        }
+                        let selected = self.sel.pieces.len() == 1 && self.sel.pieces.contains(&p.id);
+                        if ui
+                            .selectable_label(selected, weak(format!("{} · {}", p.article, p.name)))
+                            .on_hover_text("Select it on the plan")
+                            .clicked()
+                        {
+                            self.sel = crate::selection::Selection {
+                                pieces: [p.id].into(),
+                                ..Default::default()
+                            };
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    /// The blocks of an area (or of none), and a way to add one.
+    fn area_blocks(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &mut Document,
+        area: Option<u64>,
+        blocks: &[railcraft_document::BlockView],
+    ) {
+        let inside: Vec<_> = blocks.iter().filter(|b| b.area == area).collect();
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(10.0);
+            ui.label(weak("Blocks").size(11.0));
+            for b in &inside {
+                let r = ui.selectable_label(false, &b.name).on_hover_text(match area {
+                    Some(_) => "Click to select its pieces; right-click to take it out of the area",
+                    None => "Click to select its pieces",
+                });
+                if r.clicked() {
+                    self.sel = crate::selection::Selection {
+                        pieces: b.pieces.iter().copied().collect(),
+                        ..Default::default()
+                    };
+                }
+                if area.is_some() && r.secondary_clicked() {
+                    let res = doc.update_block(
+                        b.id,
+                        &BlockChanges {
+                            area: Some(0),
+                            ..Default::default()
+                        },
+                    );
+                    self.report(res);
+                }
+            }
+            if inside.is_empty() {
+                ui.label(weak("none").size(11.0));
+            }
+            let Some(area) = area else { return };
+            let others: Vec<_> = blocks.iter().filter(|b| b.area != Some(area)).collect();
+            if others.is_empty() {
+                return;
+            }
+            let mut add = None;
+            egui::ComboBox::from_id_salt(("add_block_to_area", area))
+                .selected_text("+ block")
+                .width(70.0)
+                .show_ui(ui, |ui| {
+                    for b in others {
+                        if ui.selectable_label(false, &b.name).clicked() {
+                            add = Some(b.id);
+                        }
+                    }
+                });
+            if let Some(b) = add {
+                let r = doc.update_block(
+                    b,
+                    &BlockChanges {
+                        area: Some(area),
+                        ..Default::default()
+                    },
+                );
+                self.report(r);
+            }
+        });
+    }
 
     fn benchwork(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
         let view = doc.benchwork_view(false);

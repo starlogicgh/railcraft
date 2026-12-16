@@ -2,12 +2,15 @@
 //! by the designer's Operate mode and its MCP server. Everything a person
 //! or an agent does while operating goes through here.
 
-use crate::locos::{self, Loco, LocoFunction};
-use crate::snapshot::{FeedbackState, LogEntry, Power, Snapshot, SwitchState};
-use crate::{ControlConfig, ControllerHandle, Refusal, Request};
-use railcraft_core::Layout;
+use crate::blocks::BlockGraph;
+use crate::locos::{self, DEFAULT_LOCO_LENGTH, Loco, LocoFunction, TrainSet};
+use crate::sim::{SharedSim, SimWorld, TrackSimulator};
+use crate::snapshot::{BlockState, FeedbackState, LogEntry, Power, Snapshot, SwitchState, TrainState};
+use crate::{ControlConfig, ControllerHandle, Placement, Refusal, Request, Spot};
+use railcraft_core::track::End;
+use railcraft_core::{Layout, PieceId};
 use railcraft_fileformat::{OperatingFile, OperatingState};
-use railcraft_protocols::{Direction, LocoAddress, MAX_SPEED, Simulator, Station};
+use railcraft_protocols::{Direction, LocoAddress, MAX_SPEED, Station};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -17,7 +20,8 @@ use std::sync::{Arc, Mutex};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StationChoice {
-    /// A pretend command station, to try things without hardware.
+    /// A pretend command station with pretend trains that run on the
+    /// layout: to try things without hardware.
     #[default]
     Simulator,
 }
@@ -31,9 +35,9 @@ impl StationChoice {
         }
     }
 
-    fn open(self) -> Box<dyn Station> {
+    fn open(self, sim: &SharedSim) -> Box<dyn Station> {
         match self {
-            Self::Simulator => Box::new(Simulator::new()),
+            Self::Simulator => Box::new(TrackSimulator::new(sim.clone())),
         }
     }
 }
@@ -48,7 +52,11 @@ struct Inner {
     handle: Option<Arc<ControllerHandle>>,
     station: Option<StationChoice>,
     locos: Vec<Loco>,
+    sets: Vec<TrainSet>,
     locos_error: Option<String>,
+    /// The simulated world, when operating with the simulator.
+    sim: Option<SharedSim>,
+    blocks: BlockGraph,
 }
 
 pub struct Operation {
@@ -79,6 +87,8 @@ pub struct LocoView {
     /// Known functions (from the collection) and any other that is on.
     pub functions: Vec<FunctionView>,
     pub max_speed_kmh: Option<f64>,
+    /// Length over buffers, mm, when known.
+    pub length_mm: Option<f64>,
 }
 
 /// Everything about operating, for the window and for agents.
@@ -96,6 +106,12 @@ pub struct OperationView {
     /// Locos from the train collection (and any driven by address).
     pub locos: Vec<LocoView>,
     pub feedback: Vec<FeedbackState>,
+    /// Trains on the layout: where they are, where they go, what they wait for.
+    pub trains: Vec<TrainState>,
+    /// Blocks: occupied, reserved, by which train.
+    pub blocks: Vec<BlockState>,
+    /// Sets from the train collection that can be put on the layout.
+    pub sets: Vec<TrainSet>,
     /// Log entries after `log_since`, oldest first.
     pub log: Vec<LogEntry>,
     /// The train collection locos come from.
@@ -141,17 +157,54 @@ impl Operation {
             }
         };
         let notify = self.notify.clone();
-        let handle = ControllerHandle::start(
-            ControlConfig::from_layout(layout),
-            &saved,
-            station.open(),
-            save,
-            move || notify(),
-        );
+        let config = ControlConfig::from_layout(layout);
+        let mut world = SimWorld::new(layout, &saved.switches);
+        for t in &saved.trains {
+            if let Some(loco) = locos::parse_address(&t.loco) {
+                let toward = (PieceId(t.toward.0), t.toward.1);
+                let orientation = if t.reversed {
+                    Direction::Reverse
+                } else {
+                    Direction::Forward
+                };
+                // The blocks may have changed since it was saved: put it
+                // where the controller will (it checks the same).
+                let Some(block) = config
+                    .blocks
+                    .blocks
+                    .get(&t.block)
+                    .filter(|b| b.ends.contains(&toward))
+                else {
+                    continue;
+                };
+                let room = config.blocks.length(block.id) - t.length_mm;
+                if room < crate::sim::HEAD_MARGIN {
+                    continue;
+                }
+                let p = Placement {
+                    key: t.key.clone(),
+                    name: t.name.clone(),
+                    loco,
+                    length: t.length_mm,
+                    max_kmh: t.max_kmh,
+                    block: t.block,
+                    toward,
+                    gap: t.gap_mm.unwrap_or(crate::sim::HEAD_MARGIN).clamp(0.0, room),
+                };
+                world.place(&p, orientation);
+            }
+        }
+        // Its occupancy reports for the trains just put back reach the
+        // controller with the first poll.
+        let sim = world.shared();
+        let blocks = config.blocks.clone();
+        let handle = ControllerHandle::start(config, &saved, station.open(&sim), save, move || notify());
         {
             let mut inner = self.inner();
             inner.handle = Some(Arc::new(handle));
             inner.station = Some(station);
+            inner.sim = Some(sim);
+            inner.blocks = blocks;
         }
         self.reload_locos();
         (self.notify)();
@@ -166,6 +219,7 @@ impl Operation {
         let handle = {
             let mut inner = self.inner();
             inner.station = None;
+            inner.sim = None;
             inner.handle.take()
         };
         let Some(handle) = handle else {
@@ -195,22 +249,36 @@ impl Operation {
 
     /// The layout changed in the designer.
     pub fn reconfigure(&self, layout: &Layout) {
-        if let Some(h) = &self.inner().handle {
-            h.reconfigure(ControlConfig::from_layout(layout));
+        let mut inner = self.inner();
+        if let Some(h) = inner.handle.clone() {
+            let config = ControlConfig::from_layout(layout);
+            if config.blocks != inner.blocks {
+                inner.blocks = config.blocks.clone();
+                if let Some(sim) = &inner.sim {
+                    sim.lock().expect("simulator").reconfigure(layout);
+                }
+            }
+            h.reconfigure(config);
         }
     }
 
     /// Read the locos from the train collection again.
     pub fn reload_locos(&self) {
-        let (locos, error) = match &self.collection {
-            None => (Vec::new(), None),
+        let (locos, sets, error) = match &self.collection {
+            None => (Vec::new(), Vec::new(), None),
             Some(p) => match locos::locos_from_collection(p) {
-                Ok(l) => (l, None),
-                Err(e) => (Vec::new(), Some(e)),
+                Ok(l) => {
+                    let (sets, error) = match locos::sets_from_collection(p, &l) {
+                        Ok(s) => (s, None),
+                        Err(e) => (Vec::new(), Some(e)),
+                    };
+                    (l, sets, error)
+                }
+                Err(e) => (Vec::new(), Vec::new(), Some(e)),
             },
         };
         let mut inner = self.inner();
-        if let Some(h) = &inner.handle {
+        if let Some(h) = inner.handle.clone() {
             h.set_names(
                 locos
                     .iter()
@@ -223,11 +291,232 @@ impl Operation {
             );
         }
         inner.locos = locos;
+        inner.sets = sets;
         inner.locos_error = error;
     }
 
     pub fn locos(&self) -> Vec<Loco> {
         self.inner().locos.clone()
+    }
+
+    pub fn sets(&self) -> Vec<TrainSet> {
+        self.inner().sets.clone()
+    }
+
+    pub fn block_graph(&self) -> BlockGraph {
+        self.inner().blocks.clone()
+    }
+
+    /// A block by id or name (or a unique part of its name).
+    pub fn find_block(&self, what: &str) -> Result<u64, Refusal> {
+        let graph = &self.inner().blocks;
+        let want = what.trim().to_lowercase();
+        if let Ok(id) = want.parse::<u64>()
+            && graph.blocks.contains_key(&id)
+        {
+            return Ok(id);
+        }
+        if let Some(b) = graph.blocks.values().find(|b| b.name.to_lowercase() == want) {
+            return Ok(b.id);
+        }
+        let partial: Vec<_> = graph
+            .blocks
+            .values()
+            .filter(|b| b.name.to_lowercase().contains(&want))
+            .collect();
+        let all = || {
+            graph
+                .blocks
+                .values()
+                .map(|b| format!("{} ({})", b.name, b.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        match partial.as_slice() {
+            [b] => Ok(b.id),
+            [] if graph.blocks.is_empty() => Err(Refusal::Invalid(
+                "the layout has no blocks; make blocks in the designer first".into(),
+            )),
+            [] => Err(Refusal::Invalid(format!(
+                "no block '{what}'; the blocks are: {}",
+                all()
+            ))),
+            _ => Err(Refusal::Invalid(format!(
+                "'{what}' could be several blocks: {}",
+                all()
+            ))),
+        }
+    }
+
+    /// What to put on the layout: a set (by id or name) or a loco.
+    fn placement_for(&self, what: &str) -> Result<(String, String, Loco, f64, Option<f64>), Refusal> {
+        let want = what.trim().to_lowercase();
+        let sets = self.sets();
+        let set = sets
+            .iter()
+            .find(|s| s.id == what.trim() || s.name.to_lowercase() == want)
+            .or_else(|| {
+                let partial: Vec<_> = sets
+                    .iter()
+                    .filter(|s| s.name.to_lowercase().contains(&want))
+                    .collect();
+                let locos_match = self.locos().iter().any(|l| l.name.to_lowercase().contains(&want));
+                (partial.len() == 1 && !locos_match).then(|| partial[0])
+            });
+        if let Some(s) = set {
+            let loco = self.find_loco(&s.loco)?;
+            return Ok((s.id.clone(), s.name.clone(), loco, s.length_mm, s.max_speed_kmh));
+        }
+        let loco = self.find_loco(what)?;
+        let key = loco.id.clone().unwrap_or_else(|| loco.address.to_string());
+        let length = loco.length_mm.unwrap_or(DEFAULT_LOCO_LENGTH);
+        Ok((key, loco.name.clone(), loco.clone(), length, loco.max_speed_kmh))
+    }
+
+    /// Put a loco or a set on a block. It faces `toward`: an end of the
+    /// block (None: the block's first end), and stands at `spot` in it.
+    pub fn place_train_at(
+        &self,
+        what: &str,
+        block: u64,
+        toward: Option<End>,
+        spot: Spot,
+    ) -> Result<String, Refusal> {
+        let (key, name, loco, length, max_kmh) = self.placement_for(what)?;
+        let toward = match toward {
+            Some(t) => t,
+            None => *self
+                .inner()
+                .blocks
+                .blocks
+                .get(&block)
+                .and_then(|b| b.ends.first())
+                .ok_or_else(|| Refusal::Invalid(format!("block {block} has no ends")))?,
+        };
+        // A train already on the layout with this loco is replaced (moved).
+        let existing = self.snapshot().and_then(|s| {
+            s.trains
+                .iter()
+                .find(|t| t.loco == loco.address)
+                .map(|t| t.key.clone())
+        });
+        if let Some(k) = existing.filter(|k| *k != key) {
+            self.request(Request::RemoveTrain { key: k.clone() })?;
+            if let Some(sim) = &self.inner().sim {
+                sim.lock().expect("simulator").remove(&k);
+            }
+        }
+        let block_length = self.inner().blocks.length(block);
+        let placement = Placement {
+            key,
+            name,
+            loco: loco.address,
+            length,
+            max_kmh,
+            block,
+            toward,
+            gap: spot.gap(block_length, length),
+        };
+        let text = self.request(Request::PlaceTrain(placement.clone()))?;
+        if let Some(sim) = &self.inner().sim {
+            sim.lock()
+                .expect("simulator")
+                .place(&placement, Direction::Forward);
+        }
+        Ok(text)
+    }
+
+    /// Put a loco or a set on a block, facing the end that leads towards
+    /// block `facing` (None: the block's first end).
+    pub fn place_train(
+        &self,
+        what: &str,
+        block: &str,
+        facing: Option<&str>,
+        spot: Spot,
+    ) -> Result<String, Refusal> {
+        let block = self.find_block(block)?;
+        let toward = match facing {
+            None => None,
+            Some(f) => {
+                let other = self.find_block(f)?;
+                let graph = self.block_graph();
+                Some(graph.end_toward(block, other).ok_or_else(|| {
+                    Refusal::Invalid(format!(
+                        "{} doesn't lead to {}",
+                        graph.name(block),
+                        graph.name(other)
+                    ))
+                })?)
+            }
+        };
+        self.place_train_at(what, block, toward, spot)
+    }
+
+    /// A train on the layout by key, name (or a unique part) or its loco.
+    pub fn find_train(&self, what: &str) -> Result<TrainState, Refusal> {
+        let trains = self.snapshot().map(|s| s.trains.clone()).unwrap_or_default();
+        let want = what.trim().to_lowercase();
+        if let Some(t) = trains
+            .iter()
+            .find(|t| t.key == what.trim() || t.name.to_lowercase() == want)
+        {
+            return Ok(t.clone());
+        }
+        if let Ok(loco) = self.find_loco(what)
+            && let Some(t) = trains.iter().find(|t| t.loco == loco.address)
+        {
+            return Ok(t.clone());
+        }
+        let partial: Vec<_> = trains
+            .iter()
+            .filter(|t| t.name.to_lowercase().contains(&want))
+            .collect();
+        match partial.as_slice() {
+            [t] => Ok((*t).clone()),
+            _ => Err(Refusal::Invalid(format!(
+                "no train '{what}' on the layout; on it are: {}",
+                if trains.is_empty() {
+                    "(none; place one with place_train)".to_owned()
+                } else {
+                    trains
+                        .iter()
+                        .map(|t| t.name.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ))),
+        }
+    }
+
+    pub fn remove_train(&self, what: &str) -> Result<String, Refusal> {
+        let t = self.find_train(what)?;
+        let text = self.request(Request::RemoveTrain { key: t.key.clone() })?;
+        if let Some(sim) = &self.inner().sim {
+            sim.lock().expect("simulator").remove(&t.key);
+        }
+        Ok(text)
+    }
+
+    /// Send a train to a block; speed in percent (default: as it runs, or 50 %).
+    pub fn send_train(
+        &self,
+        what: &str,
+        destination: &str,
+        speed_percent: Option<f64>,
+    ) -> Result<String, Refusal> {
+        let t = self.find_train(what)?;
+        let destination = self.find_block(destination)?;
+        if let Some(p) = speed_percent
+            && !(1.0..=100.0).contains(&p)
+        {
+            return Err(Refusal::Invalid(format!("speed is 1–100 %, not {p}")));
+        }
+        self.request(Request::SendTrain {
+            key: t.key,
+            destination,
+            speed: speed_percent.map(|p| (p / 100.0 * MAX_SPEED as f64).round() as u16),
+        })
     }
 
     /// A loco by collection id, name (or a unique part of it) or address
@@ -337,15 +626,35 @@ impl Operation {
         ))
     }
 
-    /// Set a turnout or slip by position name ("straight", "diverging",
-    /// "left", "right") or index.
-    pub fn set_switch(&self, piece: u64, position: &str) -> Result<String, Refusal> {
+    /// Set a turnout or slip (by name, "SS1-3", or piece id) by position
+    /// name ("straight", "diverging", "left", "right") or index.
+    pub fn set_switch(&self, switch: &str, position: &str) -> Result<String, Refusal> {
         let snapshot = self.handle()?.snapshot();
+        let want = switch.trim();
         let switch = snapshot
             .switches
             .iter()
-            .find(|s| s.piece == piece)
-            .ok_or(Refusal::NotASwitch(piece))?;
+            .find(|s| s.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(want)))
+            .or_else(|| {
+                let id: u64 = want.trim_start_matches('#').parse().ok()?;
+                snapshot.switches.iter().find(|s| s.piece == id)
+            })
+            .ok_or_else(|| {
+                let named: Vec<&str> = snapshot
+                    .switches
+                    .iter()
+                    .filter_map(|s| s.name.as_deref())
+                    .collect();
+                Refusal::Invalid(format!(
+                    "no turnout '{want}'; give a name{} or a piece id",
+                    if named.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", named.join(", "))
+                    }
+                ))
+            })?;
+        let piece = switch.piece;
         let p = position.trim().to_lowercase();
         let index = switch
             .positions
@@ -412,6 +721,9 @@ impl Operation {
             switches: snapshot.switches.clone(),
             locos: views,
             feedback: snapshot.feedback.clone(),
+            trains: snapshot.trains.clone(),
+            blocks: snapshot.blocks.clone(),
+            sets: self.sets(),
             log: snapshot.log_since(log_since),
             collection: self.collection.as_ref().map(|p| p.display().to_string()),
             collection_error: locos_error,
@@ -467,5 +779,6 @@ fn loco_view(loco: &Loco, snapshot: &Snapshot) -> LocoView {
         direction: state.map_or_else(Direction::default, |s| s.direction),
         functions,
         max_speed_kmh: loco.max_speed_kmh,
+        length_mm: loco.length_mm,
     }
 }

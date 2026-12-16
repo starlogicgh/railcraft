@@ -13,11 +13,23 @@ pub struct SwitchConfig {
     pub positions: Vec<SwitchPosition>,
     /// Not set up yet when `None`: the switch can't be set.
     pub control: Option<SwitchControl>,
+    /// Logical name, e.g. "SS1-3".
+    pub name: Option<String>,
+    /// The area it belongs to: (name, code).
+    pub area: Option<(String, String)>,
+}
+
+impl SwitchConfig {
+    /// How the log and messages call it: its name, else "#<piece id>".
+    pub fn display(&self) -> String {
+        self.name.clone().unwrap_or_else(|| format!("#{}", self.piece))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ControlConfig {
     pub switches: BTreeMap<u64, SwitchConfig>,
+    pub blocks: crate::blocks::BlockGraph,
 }
 
 impl ControlConfig {
@@ -35,11 +47,19 @@ impl ControlConfig {
                             article: p.article.clone(),
                             positions,
                             control: p.switch.clone(),
+                            name: p.label.clone(),
+                            area: p
+                                .area
+                                .and_then(|a| layout.area(a))
+                                .map(|a| (a.name.clone(), a.code.clone())),
                         },
                     )
                 })
             })
             .collect();
-        Self { switches }
+        Self {
+            switches,
+            blocks: crate::blocks::BlockGraph::new(layout),
+        }
     }
 }

@@ -2,6 +2,8 @@ mod canvas;
 mod operate;
 mod panels;
 mod selection;
+mod trains_panel;
+mod turnouts_panel;
 mod view3d;
 
 pub use railcraft_ui::{icons, theme};
@@ -74,12 +76,13 @@ pub enum Pane {
     Benchwork,
     Layers,
     Blocks,
+    Turnouts,
     Parts,
 }
 
 impl Pane {
     pub const TOP: [Pane; 3] = [Pane::Properties, Pane::Heights, Pane::Benchwork];
-    pub const BOTTOM: [Pane; 3] = [Pane::Layers, Pane::Blocks, Pane::Parts];
+    pub const BOTTOM: [Pane; 4] = [Pane::Layers, Pane::Blocks, Pane::Turnouts, Pane::Parts];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -88,6 +91,7 @@ impl Pane {
             Pane::Benchwork => "Benchwork",
             Pane::Layers => "Layers",
             Pane::Blocks => "Blocks",
+            Pane::Turnouts => "Areas",
             Pane::Parts => "Parts",
         }
     }
@@ -99,6 +103,7 @@ impl Pane {
             Pane::Benchwork => Icon::Bench,
             Pane::Layers => Icon::Layers,
             Pane::Blocks => Icon::Blocks,
+            Pane::Turnouts => Icon::Turnout,
             Pane::Parts => Icon::Parts,
         }
     }
@@ -187,8 +192,13 @@ struct RailCraftApp {
     loco_filter: String,
     /// The loco in the cab: name, collection id or address.
     cab: Option<String>,
+    /// Waiting for a block to be clicked on the plan.
+    pick: Option<operate::Pick>,
+    place_form: operate::PlaceForm,
     /// Document revision the operation was last told about.
     op_revision: u64,
+    /// The last layout load the view was fitted to (see `Document::loaded`).
+    fitted_load: Option<u64>,
     /// Last error or notice, shown in the status bar.
     message: Option<String>,
     pending: Option<FileAction>,
@@ -233,7 +243,10 @@ impl RailCraftApp {
             station: StationChoice::default(),
             loco_filter: String::new(),
             cab: None,
+            pick: None,
+            place_form: Default::default(),
             op_revision: 0,
+            fitted_load: None,
             message: None,
             pending: None,
         }
@@ -451,6 +464,7 @@ impl RailCraftApp {
                 self.sel.end = None;
             }
             CanvasEvent::ClearSelection => self.sel.clear(),
+            CanvasEvent::Block { block, at } => self.block_clicked(block, at),
             CanvasEvent::ToggleSwitch(piece) => {
                 let r = self.op.toggle_switch(piece);
                 match r {
@@ -484,7 +498,8 @@ impl RailCraftApp {
             self.emergency_stop();
         }
         if self.mode == Mode::Operate {
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Esc cancels picking a block first, then leaves Operate.
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.pick.take().is_none() {
                 self.set_mode(Mode::Design);
             }
             return;
@@ -1135,6 +1150,13 @@ impl eframe::App for RailCraftApp {
 
         self.keyboard(ui, &mut doc);
 
+        // A layout just opened (here, by an agent, or at start): show all of it.
+        // Wait for the first frame that measured the canvas.
+        if self.fitted_load != Some(doc.loaded()) && self.canvas_size.is_some() {
+            self.fitted_load = Some(doc.loaded());
+            self.fit_view(ui, &doc);
+        }
+
         // Operating follows edits made here (turnout settings).
         if doc.revision() != self.op_revision {
             self.op_revision = doc.revision();
@@ -1161,6 +1183,16 @@ impl eframe::App for RailCraftApp {
                 .size_range(280.0..=520.0)
                 .frame(theme::bar(theme::panel(), Margin::ZERO))
                 .show(ui, |ui| self.operate_panel(ui, &doc));
+            egui::Panel::right("trains")
+                .default_size(320.0)
+                .size_range(260.0..=520.0)
+                .frame(theme::bar(theme::panel(), Margin::ZERO))
+                .show(ui, |ui| self.trains_panel(ui));
+            egui::Panel::bottom("turnouts")
+                .default_size(170.0)
+                .size_range(90.0..=420.0)
+                .frame(theme::bar(theme::panel(), Margin::ZERO))
+                .show(ui, |ui| self.turnouts_panel(ui));
         } else {
             egui::Panel::left("tools")
                 .exact_size(40.0)
@@ -1206,9 +1238,15 @@ impl eframe::App for RailCraftApp {
                     return Vec::new();
                 }
                 self.canvas_size = Some(ui.available_size());
-                let snapshot = self.op.snapshot();
-                let switches = operating.then(|| snapshot.as_ref().map_or(&[][..], |s| &s.switches[..]));
-                canvas::show(ui, &mut self.canvas, &doc, &self.sel, gauge, &preview, switches)
+                let snapshot = self.op.snapshot().unwrap_or_default();
+                let overlay = canvas::Operating {
+                    switches: &snapshot.switches,
+                    blocks: &snapshot.blocks,
+                    trains: &snapshot.trains,
+                    picking: self.pick.is_some(),
+                };
+                let overlay = operating.then_some(&overlay);
+                canvas::show(ui, &mut self.canvas, &doc, &self.sel, gauge, &preview, overlay)
             })
             .inner;
         for event in events {

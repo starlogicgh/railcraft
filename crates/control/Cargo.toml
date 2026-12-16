@@ -16,6 +16,7 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+railcraft-catalog.workspace = true
 serde_json.workspace = true
 
 [lints]

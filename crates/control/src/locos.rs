@@ -29,7 +29,24 @@ pub struct Loco {
     pub functions: Vec<LocoFunction>,
     /// Scale top speed, km/h, when known.
     pub max_speed_kmh: Option<f64>,
+    /// Length over buffers, mm, when known.
+    pub length_mm: Option<f64>,
 }
+
+/// A set from the collection (a train of vehicles) that can be put on the
+/// layout and driven by its loco.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct TrainSet {
+    pub id: String,
+    pub name: String,
+    /// Collection id of the loco that drives it.
+    pub loco: String,
+    pub length_mm: f64,
+    pub max_speed_kmh: Option<f64>,
+}
+
+/// Length assumed for a loco whose length isn't in the collection, mm.
+pub const DEFAULT_LOCO_LENGTH: f64 = 200.0;
 
 impl Loco {
     /// A loco known only by its address.
@@ -41,6 +58,7 @@ impl Loco {
             other_addresses: Vec::new(),
             functions: Vec::new(),
             max_speed_kmh: None,
+            length_mm: None,
         }
     }
 
@@ -57,6 +75,18 @@ impl Loco {
             })
             .map(|f| f.number)
     }
+}
+
+/// Model scale (H0).
+pub const SCALE: f64 = 87.0;
+/// Top speed assumed for a loco whose top speed isn't in the collection, km/h.
+pub const DEFAULT_MAX_KMH: f64 = 120.0;
+
+/// How fast a model runs at a speed (0..=1000), in mm/s: the speed is a
+/// share of the loco's scale top speed.
+pub fn model_speed(speed: u16, max_kmh: Option<f64>) -> f64 {
+    let kmh = max_kmh.unwrap_or(DEFAULT_MAX_KMH) * speed as f64 / railcraft_protocols::MAX_SPEED as f64;
+    kmh / 3.6 * 1000.0 / SCALE
 }
 
 /// Every powered item in the collection that has a drive decoder with an
@@ -112,10 +142,38 @@ pub fn locos_from_collection(path: &Path) -> Result<Vec<Loco>, String> {
                 })
                 .collect(),
             max_speed_kmh: item.driving.as_ref().and_then(|d| d.max_speed_kmh),
+            length_mm: summary.length_mm,
         });
     }
     locos.sort_by_key(|l| l.name.to_lowercase());
     Ok(locos)
+}
+
+/// The sets in the collection with a loco that can be driven (the first
+/// powered vehicle with an address). Sets without one are left out.
+pub fn sets_from_collection(path: &Path, locos: &[Loco]) -> Result<Vec<TrainSet>, String> {
+    let c = Collection::open(path).map_err(|e| e.to_string())?;
+    let mut sets = Vec::new();
+    for summary in c.list_sets().map_err(|e| e.to_string())? {
+        let set = c.set(&summary.id).map_err(|e| e.to_string())?;
+        let Some(loco) = set
+            .members
+            .iter()
+            .find_map(|m| locos.iter().find(|l| l.id.as_deref() == Some(m.item.as_str())))
+        else {
+            continue;
+        };
+        let unknown = set.unknown_lengths as f64 * DEFAULT_LOCO_LENGTH;
+        sets.push(TrainSet {
+            id: set.id.clone(),
+            name: set.name.clone(),
+            loco: loco.id.clone().unwrap_or_default(),
+            length_mm: set.length_mm + unknown,
+            max_speed_kmh: set.max_speed_kmh.or(loco.max_speed_kmh),
+        });
+    }
+    sets.sort_by_key(|s| s.name.to_lowercase());
+    Ok(sets)
 }
 
 /// Read "MM 21", "mm:21", "DCC 212" or "dcc212" as an address.

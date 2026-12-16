@@ -351,6 +351,86 @@ Agreed after trying the first Operate mode:
 Then: block settings for real feedback (contacts per block, for the Gleisbox
 with s88), and automatic operation (schedules) in the right-hand panel.
 
+### Built
+
+- `core::track`: which connectors touch, and the ways through each piece.
+- `control::blocks`: the block graph worked out from the track: block ends
+  (with where they are on the plan), lengths, and every link from block to
+  block with the turnout positions it needs; route search (shortest, without
+  reversing).
+- `control::sim`: the simulator runs placed trains along the track by time
+  and speed (a loco's scale top speed, 120 km/h when unknown), follows the
+  turnouts as they really stand, reports occupancy per block, and switches
+  the power off when a train runs off the track or through a turnout set
+  the wrong way.
+- The controller follows trains from block to block on occupancy. It keeps
+  reservations, reserves the block ahead and locks the turnouts on the way
+  (a lock is released once the train's tail has passed), and estimates
+  where the front is. A train stops 60 mm before the end of its block when
+  the way ahead isn't free, says why, and drives on by itself when it is.
+  Occupancy where no train is expected is an emergency stop. Turning round
+  swaps the train's front and tail. Trains are saved in the operating file
+  (format 2; format 1 still loads).
+- Destinations: the route is set ahead link by link. Driving by hand
+  cancels a destination, and the train stops in its destination block.
+- Window: occupied and reserved blocks and the train names (with an arrow
+  for the way each faces) on the plan. Click a train's block to take it into
+  the cab. In the cab: "Place loco…" or "Place <set>…", then click a block
+  (it faces the end nearest the click), "Send to…" (list) or "Pick on plan",
+  and "Take off". The running list shows each train's block, destination
+  and what it waits for.
+- MCP: `place_train`, `remove_train` and `send_train`; `get_operation` gives
+  trains, blocks and sets.
+
+Then, after feedback on the window:
+
+- Operate mode has three panels around the plan:
+  - Left: command station, power, STOP and the log.
+  - Right: Trains. The selected train's controls are at the top: speed
+    (for a waiting train, the speed it is asked to run at), direction,
+    functions, Send to…, Move, and Take off. Below that is every train on
+    the layout with its block, state and quick Stop/✕, then the collection
+    to pick from.
+  - Bottom: Turnouts, one card per area, side by side like a control desk.
+- Taking a train off works in any state: a moving train is stopped first,
+  its destination cancelled, and its blocks and turnouts freed.
+- Placing uses a form. Choose the train (the loco alone or one of its
+  sets), the block (from a list or on the plan), the end it faces ("east
+  end → Loop"), and where in the block: beginning, middle or end. Where a
+  train stands is saved (`gap_mm`), so it comes back at the same spot.
+- Areas (design format 6): a station, shadow station or junction, with a
+  short code. Turnouts and slips get a logical name and an area.
+  - "Group from track" makes areas. Turnouts joined outside blocks form a
+    throat, and throats sharing two or more blocks are one station, named
+    after its tracks ("Shadow 1 track 1/2" → "Shadow 1", code "SHA1").
+  - "Name automatically" numbers turnouts left to right ("SS1-1",
+    "SS1-2"; "W1" outside an area).
+  - Both are in the designer's Turnouts pane and in MCP (`group_switches`,
+    `name_switches`, `create_area`, `update_area`, `delete_area`,
+    `update_switch`).
+  - The log and messages use the names, and `set_switch` accepts a name.
+
+- Trains are drawn on the track itself: a bar as long as the train, from
+  its estimated front back along the rails, through the turnouts as they
+  are set, with a pointed front. The snapshot carries it as `body`, so
+  agents can see where a train stands too.
+
+- Block names are shown on the plan in Operate mode, beside their track,
+  with the block's colour (and "for <train>" while reserved).
+- Blocks belong to an area too (a station, the line). The designer's
+  Areas pane lists each area's blocks and turnouts, and every row in the
+  Blocks pane has an area picker. Agents use `update_block` with `area`.
+- Saved trains are put back in the simulator only where the controller
+  puts them. When the blocks have changed since, the two used to disagree
+  about where a train stood.
+
+Learned from trying it: two trains sent head-on over the one-block loop
+wait for each other (safe, but stuck), and a person has to resolve it.
+Automation will need to see deadlocks coming, for example by reserving
+further ahead or keeping passing places free. Stopping is open loop (speed
+× time), so with real hardware it needs measured speeds and braking
+distances, or a stop contact per block.
+
 ## Plan
 
 ### Phases

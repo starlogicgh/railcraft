@@ -11,8 +11,9 @@ pub const DESIGN_EXTENSION: &str = "railcraft";
 /// 1: track pieces only. 2: layers, blocks, shapes and heights.
 /// 3: benchwork settings. 4: track support per piece (bridges) and
 /// roadbed/trackbed widths. 5: decoder addresses of turnouts and slips.
+/// 6: areas, names of turnouts and slips, and the area of blocks.
 /// Older versions load: missing parts get defaults (see `Layout::normalize`).
-pub const DESIGN_FORMAT_VERSION: u32 = 5;
+pub const DESIGN_FORMAT_VERSION: u32 = 6;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -68,8 +69,31 @@ impl DesignFile {
 /// knows: accessory decoders don't report back) and, later, where each
 /// train stands.
 pub const OPERATING_EXTENSION: &str = "railcraft-state";
-/// 1: turnout positions.
-pub const OPERATING_FORMAT_VERSION: u32 = 1;
+/// 1: turnout positions. 2: trains on the layout.
+pub const OPERATING_FORMAT_VERSION: u32 = 2;
+
+/// A train placed on the layout, as saved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedTrain {
+    /// Collection item or set id, or an address like "MM 21".
+    pub key: String,
+    pub name: String,
+    /// The loco's address, e.g. "MM 21".
+    pub loco: String,
+    pub length_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_kmh: Option<f64>,
+    /// The block its front is in.
+    pub block: u64,
+    /// The end of that block it faces: [piece, connector].
+    pub toward: (u64, usize),
+    /// True when driving in reverse runs towards `toward`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reversed: bool,
+    /// How far its front stands from `toward`, mm (missing: near the end).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_mm: Option<f64>,
+}
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct OperatingState {
@@ -77,6 +101,9 @@ pub struct OperatingState {
     /// not listed are in an unknown position.
     #[serde(default)]
     pub switches: std::collections::BTreeMap<u64, usize>,
+    /// Trains on the layout and where they stand.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trains: Vec<SavedTrain>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

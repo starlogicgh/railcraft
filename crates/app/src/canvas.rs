@@ -2,7 +2,7 @@
 
 use crate::selection::Selection;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2};
-use railcraft_control::SwitchState;
+use railcraft_control::{BlockState, SwitchState, TrainState};
 use railcraft_core::{
     BenchLayer, BenchPart, BenchPartKind, Benchwork, Color, HeightConflict, Layer, LayerKind, Layout,
     PieceGeometry, PieceId, PlacedPiece, Pose, Shape, ShapeKind, glam::DVec2, snap::free_connectors,
@@ -189,6 +189,20 @@ pub enum CanvasEvent {
     AddShape(ShapeGeometry),
     /// Operating: a turnout or slip was clicked; set it to its next position.
     ToggleSwitch(u64),
+    /// Operating: a block was clicked at `at` (world mm).
+    Block {
+        block: u64,
+        at: DVec2,
+    },
+}
+
+/// What operating adds to the plan.
+pub struct Operating<'a> {
+    pub switches: &'a [SwitchState],
+    pub blocks: &'a [BlockState],
+    pub trains: &'a [TrainState],
+    /// Picking a block (to place or send a train): blocks react to the pointer.
+    pub picking: bool,
 }
 
 fn c32(c: Color) -> Color32 {
@@ -227,8 +241,9 @@ pub fn show(
     sel: &Selection,
     gauge: f64,
     preview: &[(PieceGeometry, Pose)],
-    operate: Option<&[SwitchState]>,
+    operating: Option<&Operating>,
 ) -> Vec<CanvasEvent> {
+    let operate = operating.map(|o| o.switches);
     let layout = doc.layout();
     let report = doc.heights();
     let mut events = Vec::new();
@@ -280,11 +295,24 @@ pub fn show(
             })
     };
     let is_switch = |id: PieceId| operate.is_some_and(|o| o.iter().any(|s| s.piece == id.0));
+    let in_block = |id: PieceId| layout.piece(id).and_then(|p| p.block);
+    let has_train = |id: PieceId| {
+        in_block(id)
+            .is_some_and(|b| operating.is_some_and(|o| o.trains.iter().any(|t| t.blocks.contains(&b.0))))
+    };
+    let picking = operating.is_some_and(|o| o.picking);
     let hovered_piece = match (state.tool, operate) {
-        // Operating: only turnouts react to the pointer.
+        // Operating: turnouts react to the pointer, and blocks with a
+        // train in them (or any block while picking one).
         (_, Some(_)) => pointer_world
             .and_then(|w| layout.hit_test_where(w, tolerance, |p| layout.is_visible(p.layer)))
-            .filter(|&id| is_switch(id)),
+            .filter(|&id| {
+                if picking {
+                    in_block(id).is_some()
+                } else {
+                    is_switch(id) || has_train(id)
+                }
+            }),
         (Tool::Select, None) => pointer_world.and_then(|w| layout.hit_test_where(w, tolerance, editable)),
         _ => None,
     };
@@ -303,7 +331,12 @@ pub fn show(
             if response.clicked()
                 && let Some(id) = hovered_piece
             {
-                events.push(CanvasEvent::ToggleSwitch(id.0));
+                match (in_block(id), pointer_world) {
+                    (Some(b), Some(at)) if picking || !is_switch(id) => {
+                        events.push(CanvasEvent::Block { block: b.0, at });
+                    }
+                    _ => events.push(CanvasEvent::ToggleSwitch(id.0)),
+                }
             }
         }
         Tool::Select => {
@@ -498,12 +531,23 @@ pub fn show(
         );
     }
 
-    if let Some(switches) = operate {
-        draw_switch_states(&painter, rect, view, layout, switches, bed_width);
+    if let Some(o) = operating {
+        draw_blocks(
+            &painter,
+            rect,
+            view,
+            layout,
+            o,
+            bed_width,
+            hovered_piece.and_then(in_block),
+        );
+        draw_switch_states(&painter, rect, view, layout, o.switches, bed_width);
+        draw_block_names(&painter, rect, view, layout, o, bed_width);
+        draw_trains(&painter, rect, view, layout, o.trains, bed_width);
     }
 
     // Overlays: block names, heights, conflicts, open and selected ends.
-    if state.color_mode == ColorMode::Block {
+    if state.color_mode == ColorMode::Block && operating.is_none() {
         for block in &layout.blocks {
             let pts: Vec<DVec2> = layout
                 .block_pieces(block.id)
@@ -668,6 +712,231 @@ fn draw_height_labels(
             painter.galley(r.min + Vec2::new(3.0, 1.0), galley, color);
         }
     }
+}
+
+/// Operating: occupied blocks in red, reserved ones in amber, the block
+/// under the pointer while picking in the accent colour.
+fn draw_blocks(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view: &View,
+    layout: &Layout,
+    o: &Operating,
+    bed_width: f64,
+    hovered: Option<railcraft_core::BlockId>,
+) {
+    let width = (bed_width as f32 * view.scale * 0.7).max(3.0);
+    for b in o.blocks {
+        let id = railcraft_core::BlockId(b.id);
+        let has_train = o.trains.iter().any(|t| t.blocks.contains(&b.id));
+        let color = if o.picking && hovered == Some(id) {
+            crate::theme::accent()
+        } else if b.occupied || has_train {
+            crate::theme::error()
+        } else if b.reserved {
+            crate::theme::warn()
+        } else {
+            continue;
+        };
+        for p in layout.block_pieces(id).filter(|p| layout.is_visible(p.layer)) {
+            for pts in p.world_paths(5.0) {
+                let pts: Vec<Pos2> = pts.iter().map(|&q| view.to_screen(rect, q)).collect();
+                painter.add(egui::Shape::line(
+                    pts,
+                    Stroke::new(width, color.gamma_multiply(0.55)),
+                ));
+            }
+        }
+    }
+}
+
+/// Operating: every block's name beside the middle of its track, above it
+/// on screen (train names go below), with its colour and what is in it.
+fn draw_block_names(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view: &View,
+    layout: &Layout,
+    o: &Operating,
+    bed_width: f64,
+) {
+    for b in &layout.blocks {
+        // The block's track, as one cloud of points along its main routes.
+        let pts: Vec<DVec2> = layout
+            .block_pieces(b.id)
+            .filter(|p| layout.is_visible(p.layer))
+            .filter_map(|p| p.world_paths(10.0).into_iter().next())
+            .flatten()
+            .collect();
+        if pts.len() < 2 {
+            continue;
+        }
+        let c = pts.iter().fold(DVec2::ZERO, |a, &q| a + q) / pts.len() as f64;
+        let (i, _) = pts
+            .iter()
+            .enumerate()
+            .map(|(i, q)| (i, q.distance(c)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("points");
+        let (a, z) = (pts[i.saturating_sub(1)], pts[(i + 1).min(pts.len() - 1)]);
+        let at = view.to_screen(rect, pts[i]);
+        let along = (view.to_screen(rect, z) - view.to_screen(rect, a)).normalized();
+        let mut normal = if along.is_finite() {
+            Vec2::new(-along.y, along.x)
+        } else {
+            Vec2::new(0.0, -1.0)
+        };
+        if normal.y > 0.0 {
+            normal = -normal; // above the track on screen
+        }
+        let state = o.blocks.iter().find(|s| s.id == b.id.0);
+        let mut text = b.name.clone();
+        if let Some(s) = state
+            && s.reserved
+            && let Some(t) = &s.train
+        {
+            text = format!("{text} · for {t}");
+        }
+        let galley = painter.layout_no_wrap(text, FontId::proportional(11.5), crate::theme::palette().text);
+        let offset = (bed_width as f32 * view.scale * 0.5).max(4.0) + 5.0;
+        let size = galley.size() + Vec2::new(14.0, 4.0);
+        // Put the chip so its edge nearest the track is `offset` away.
+        let reach = (normal.x.abs() * size.x + normal.y.abs() * size.y) / 2.0;
+        let center = at + normal * (offset + reach);
+        let r = egui::Rect::from_center_size(center, size);
+        painter.rect_filled(r, 3.0, crate::theme::palette().panel.gamma_multiply(0.92));
+        painter.rect_stroke(
+            r,
+            3.0,
+            Stroke::new(1.0, crate::theme::palette().line),
+            egui::StrokeKind::Inside,
+        );
+        // The block's colour as a stripe on the left.
+        let stripe = egui::Rect::from_min_size(r.min + Vec2::new(3.0, 3.0), Vec2::new(4.0, r.height() - 6.0));
+        painter.rect_filled(stripe, 1.0, c32(b.color));
+        painter.galley(r.min + Vec2::new(10.0, 2.0), galley, crate::theme::palette().text);
+    }
+}
+
+/// Operating: each train's name in its block, with an arrow at the end
+/// it faces.
+fn draw_trains(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view: &View,
+    layout: &Layout,
+    trains: &[TrainState],
+    bed_width: f64,
+) {
+    for t in trains {
+        if t.body.len() >= 2 {
+            draw_train_body(painter, rect, view, t, bed_width);
+            continue;
+        }
+        let pts: Vec<DVec2> = layout
+            .block_pieces(railcraft_core::BlockId(t.block))
+            .filter_map(|p| {
+                let main = p.world_paths(20.0).into_iter().next()?;
+                main.get(main.len() / 2).copied()
+            })
+            .collect();
+        if pts.is_empty() {
+            continue;
+        }
+        let c = pts.iter().fold(DVec2::ZERO, |a, &b| a + b) / pts.len() as f64;
+        let at = view.to_screen(rect, c) + Vec2::new(0.0, (bed_width as f32 * view.scale).max(6.0) + 2.0);
+        let text = match &t.destination {
+            Some(d) => format!("{} → {d}", t.name),
+            None => t.name.clone(),
+        };
+        let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), Color32::WHITE);
+        let r = Align2::CENTER_TOP
+            .anchor_size(at, galley.size())
+            .expand2(Vec2::new(5.0, 2.0));
+        let fill = if t.waiting.is_some() {
+            crate::theme::warn()
+        } else {
+            crate::theme::error()
+        };
+        painter.rect_filled(r, 4.0, fill);
+        painter.galley(r.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
+        // The way it faces: a triangle at that block end, pointing out.
+        let front = DVec2::new(t.facing[0], t.facing[1]);
+        let tip = view.to_screen(rect, front);
+        let dir = (tip - view.to_screen(rect, c)).normalized();
+        if dir.is_finite() {
+            let side = Vec2::new(-dir.y, dir.x);
+            let s = 7.0;
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    tip,
+                    tip - dir * s * 1.6 + side * s,
+                    tip - dir * s * 1.6 - side * s,
+                ],
+                fill,
+                Stroke::new(1.0, Color32::WHITE),
+            ));
+        }
+    }
+}
+
+/// A train on the track: a bar as long as the train along the rails, its
+/// front pointed, its name beside it.
+fn draw_train_body(painter: &egui::Painter, rect: egui::Rect, view: &View, t: &TrainState, bed_width: f64) {
+    let pts: Vec<Pos2> = t
+        .body
+        .iter()
+        .map(|p| view.to_screen(rect, DVec2::new(p[0], p[1])))
+        .collect();
+    let width = (bed_width as f32 * view.scale * 0.8).max(6.0);
+    let fill = if t.waiting.is_some() {
+        crate::theme::warn()
+    } else {
+        Color32::from_rgb(40, 100, 215)
+    };
+    let outline = Color32::from_rgb(20, 24, 32);
+    painter.add(egui::Shape::line(pts.clone(), Stroke::new(width + 3.0, outline)));
+    painter.add(egui::Shape::line(pts.clone(), Stroke::new(width, fill)));
+    // The front: a point ahead of the body, the way it faces.
+    let (front, behind) = (pts[0], pts[1]);
+    let dir = (front - behind).normalized();
+    if dir.is_finite() {
+        let side = Vec2::new(-dir.y, dir.x) * (width / 2.0 + 1.5);
+        let tip = front + dir * (width * 0.9).max(6.0);
+        painter.add(egui::Shape::convex_polygon(
+            vec![front + side, tip, front - side],
+            fill,
+            Stroke::new(1.5, outline),
+        ));
+    }
+    // Couplings between locos and cars are not known: mark the tail.
+    if let Some(&tail) = pts.last() {
+        painter.circle_filled(tail, width / 2.0, fill);
+    }
+    // The name beside the middle of the train.
+    let mid = pts[pts.len() / 2];
+    let a = pts[(pts.len() / 2).saturating_sub(1)];
+    let b = pts[(pts.len() / 2 + 1).min(pts.len() - 1)];
+    let along = (b - a).normalized();
+    let mut normal = if along.is_finite() {
+        Vec2::new(-along.y, along.x)
+    } else {
+        Vec2::new(0.0, 1.0)
+    };
+    if normal.y < 0.0 {
+        normal = -normal; // below the track on screen
+    }
+    let text = match &t.destination {
+        Some(d) => format!("{} → {d}", t.name),
+        None => t.name.clone(),
+    };
+    let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::WHITE);
+    let at = mid + normal * (width / 2.0 + 6.0 + galley.size().y / 2.0);
+    let r = Align2::CENTER_CENTER
+        .anchor_size(at, galley.size())
+        .expand2(Vec2::new(4.0, 1.5));
+    painter.rect_filled(r, 3.0, fill.gamma_multiply(0.9));
+    painter.galley(r.min + Vec2::new(4.0, 1.5), galley, Color32::WHITE);
 }
 
 /// Operating: the route each turnout is set to, in green; amber while it

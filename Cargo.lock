@@ -3392,6 +3392,7 @@ dependencies = [
 name = "railcraft-control"
 version = "0.1.0"
 dependencies = [
+ "railcraft-catalog",
  "railcraft-core",
  "railcraft-fileformat",
  "railcraft-protocols",

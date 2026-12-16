@@ -257,6 +257,7 @@ fn a_locked_turnout_cannot_be_switched() {
         ),
         Err(Refusal::Locked {
             piece: TURNOUT,
+            name: format!("#{TURNOUT}"),
             by: "route of V 200".into()
         })
     );

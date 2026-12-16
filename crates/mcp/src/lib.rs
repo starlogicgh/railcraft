@@ -7,10 +7,10 @@
 //! stdio.
 
 use railcraft_document::{
-    BenchworkChanges, BenchworkView, BlockChanges, BlockView, ConnectResult, ConnectionPlan, DeleteResult,
-    Document, EndRef, HeightRulesView, LayerChanges, LayerKindView, LayerView, LayoutView, ModelExport,
-    ModelFormat, ModelGroup, OpError, PartLine, PieceInfo, PieceView, Placement, ShapeGeometry, ShapeStyle,
-    ShapeView, SharedDocument, SystemInfo, TrackSupport,
+    AreaView, BenchworkChanges, BenchworkView, BlockChanges, BlockView, ConnectResult, ConnectionPlan,
+    DeleteResult, Document, EndRef, HeightRulesView, LayerChanges, LayerKindView, LayerView, LayoutView,
+    ModelExport, ModelFormat, ModelGroup, OpError, PartLine, PieceInfo, PieceView, Placement, ShapeGeometry,
+    ShapeStyle, ShapeView, SharedDocument, SwitchChanges, SystemInfo, TrackSupport,
 };
 use rmcp::{
     Json, ServerHandler, ServiceExt,
@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 pub use railcraft_control;
 use railcraft_control::{
-    Direction as Travel, Operation, OperationView, Refusal, Request, SharedOperation, StationChoice,
+    Direction as Travel, Operation, OperationView, Refusal, Request, SharedOperation, Spot, StationChoice,
 };
 pub use railcraft_document;
 pub use railcraft_roster;
@@ -68,6 +68,10 @@ layers (frame, table top, risers, roadbed, trackbed = cork underlay): hide, lock
 with update_layer and move_layer, but they can't be drawn on or deleted. \
 Turnouts and slips get their accessory decoder address(es) with set_switch_control; \
 get_layout shows each switch piece's positions (straight, diverging, left, right) and settings. \
+Areas (stations, shadow stations, junctions) group turnouts: group_switches works them out \
+from the track, name_switches gives turnouts names like \"SS1-3\" (area code and number, left \
+to right); create_area, update_area and update_switch set them by hand. set_switch accepts \
+a turnout's name. \
 The human user sees every change live in the RailCraft window.
 
 Operating (driving trains): start_operating connects to a command station (simulator for now) \
@@ -76,7 +80,15 @@ and a log; pass log_since to get only new entries. set_power switches track powe
 moves while it is off. drive sets a loco's speed in percent (by name, collection id or address \
 like \"MM 21\"); set_function by number or role (horn, headlights); set_switch sets a turnout \
 by position name. Requests go through the same safety checks as the window and are refused \
-with a reason (power off, turnout locked). emergency_stop always works and switches the track off.";
+with a reason (power off, turnout locked). emergency_stop always works and switches the track off.
+
+Trains on the layout: place_train puts a loco or a set from the collection on a block (the \
+simulator then runs it along the track). A placed train is tracked from block to block and \
+protected: driving it reserves the block ahead and stops it before a block that is occupied, \
+reserved or whose turnouts aren't set, and it drives on by itself once the way is clear (its \
+`waiting` in get_operation's trains says why it stands). send_train gives it a destination \
+block: the route is found, turnouts are set and locked, and it stops there; it only runs the \
+way it faces, so turn it round first (drive with the other direction) when needed.";
 
 /// Called after every change, e.g. to make the GUI redraw.
 pub type OnChange = Arc<dyn Fn() + Send + Sync>;
@@ -197,6 +209,84 @@ pub struct MoveToLayerParams {
     pub layer: u64,
 }
 
+/// A turnout by name or by piece id.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SwitchRef {
+    Id(u64),
+    Name(String),
+}
+
+impl SwitchRef {
+    fn text(&self) -> String {
+        match self {
+            Self::Id(id) => id.to_string(),
+            Self::Name(n) => n.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateAreaParams {
+    /// E.g. "Shadow station 1", "Main station".
+    pub name: String,
+    /// Short code turnout names start with, e.g. "SS1" (default: made from the name).
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateAreaParams {
+    /// Area id from get_layout.
+    pub area: u64,
+    pub name: Option<String>,
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AreaParams {
+    /// Area id from get_layout.
+    pub area: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateSwitchParams {
+    /// Piece id of the turnout or slip.
+    pub piece: u64,
+    #[serde(flatten)]
+    pub changes: SwitchChanges,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GroupSwitchesParams {
+    /// Also move turnouts that are already in an area (default: only those without one).
+    #[serde(default)]
+    pub replace: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NameSwitchesParams {
+    /// Also rename turnouts that already have a name (default: only unnamed ones).
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AreaList {
+    pub areas: Vec<AreaView>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SwitchName {
+    pub piece: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SwitchNames {
+    /// The turnouts that got a (new) name.
+    pub named: Vec<SwitchName>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateBlockParams {
     /// Block name (default "Block N").
@@ -260,8 +350,8 @@ pub struct PowerParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SetSwitchStateParams {
-    /// Piece id of the turnout or slip.
-    pub piece: u64,
+    /// The turnout or slip: its name ("SS1-3") or piece id.
+    pub piece: SwitchRef,
     /// Position name (straight, diverging, left, right) or index.
     pub position: String,
 }
@@ -274,6 +364,38 @@ pub struct DriveParams {
     pub speed_percent: f64,
     /// forward or reverse; leave out to keep the direction.
     pub direction: Option<Travel>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PlaceTrainParams {
+    /// A set from the collection (name or id; get_operation's sets) or a loco
+    /// (name, collection id or address like "MM 21"). A set's length is its vehicles'.
+    pub train: String,
+    /// Block name or id (get_operation's blocks).
+    pub block: String,
+    /// The neighbouring block the train faces (drives towards when going
+    /// forward). Default: the block's first end.
+    pub facing: Option<String>,
+    /// Where in the block, seen the way it faces: start (its tail at the
+    /// back), middle, or end (its front near the end it faces; the default).
+    #[serde(default)]
+    pub at: Spot,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TrainParams {
+    /// Train name (or a unique part), set or loco id, or its loco.
+    pub train: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SendTrainParams {
+    /// Train name (or a unique part), set or loco id, or its loco.
+    pub train: String,
+    /// Destination block name or id.
+    pub destination: String,
+    /// 1–100 % of top speed. Default: the speed it runs at, or 50 %.
+    pub speed_percent: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -671,6 +793,63 @@ impl RailCraftServer {
         )
     }
 
+    // --- Areas and turnout names ---
+
+    #[tool(
+        description = "Create an area: a part of the layout like a station, shadow station or junction. Turnouts are grouped by area and their names start with its code."
+    )]
+    async fn create_area(&self, Parameters(p): Parameters<CreateAreaParams>) -> ToolResult<AreaView> {
+        self.edit(|d| d.create_area(&p.name, p.code.as_deref()))
+    }
+
+    #[tool(
+        description = "Rename an area or change its code. Turnout names stay; run name_switches with overwrite to follow a new code."
+    )]
+    async fn update_area(&self, Parameters(p): Parameters<UpdateAreaParams>) -> ToolResult<AreaView> {
+        self.edit(|d| d.update_area(p.area, p.name.as_deref(), p.code.as_deref()))
+    }
+
+    #[tool(
+        description = "Delete an area. Its turnouts stay, outside any area.",
+        annotations(destructive_hint = true)
+    )]
+    async fn delete_area(&self, Parameters(p): Parameters<AreaParams>) -> Result<String, String> {
+        self.done(|d| d.delete_area(p.area), format!("Deleted area {}.", p.area))
+    }
+
+    #[tool(
+        description = "Name a turnout or slip (a unique logical name like \"SS1-3\"; \"\" removes it) and/or put it in an area (area id; 0 takes it out)."
+    )]
+    async fn update_switch(&self, Parameters(p): Parameters<UpdateSwitchParams>) -> ToolResult<PieceView> {
+        self.edit(|d| d.update_switch(p.piece, &p.changes))
+    }
+
+    #[tool(
+        description = "Group turnouts into areas worked out from the track: turnouts joined by track outside blocks form a station throat; throats sharing two or more blocks are one station, named after what its tracks' names have in common (\"Shadow 1 track 1/2\" gives \"Shadow 1\"). Returns the areas that got turnouts; rename them with update_area."
+    )]
+    async fn group_switches(&self, Parameters(p): Parameters<GroupSwitchesParams>) -> ToolResult<AreaList> {
+        self.edit(|d| {
+            Ok(AreaList {
+                areas: d.group_switches(p.replace),
+            })
+        })
+    }
+
+    #[tool(
+        description = "Name turnouts by area code and number, left to right on the plan (\"SS1-1\", \"SS1-2\"; \"W1\" outside an area)."
+    )]
+    async fn name_switches(&self, Parameters(p): Parameters<NameSwitchesParams>) -> ToolResult<SwitchNames> {
+        self.edit(|d| {
+            Ok(SwitchNames {
+                named: d
+                    .name_switches(p.overwrite)
+                    .into_iter()
+                    .map(|(piece, name)| SwitchName { piece, name })
+                    .collect(),
+            })
+        })
+    }
+
     // --- Blocks ---
 
     #[tool(description = "Create a block (a track section for train control) from pieces.")]
@@ -678,7 +857,9 @@ impl RailCraftServer {
         self.edit(|d| d.create_block(p.name.as_deref(), &p.pieces, p.color.as_deref()))
     }
 
-    #[tool(description = "Rename a block or change its colour.")]
+    #[tool(
+        description = "Rename a block, change its colour, or put it in an area (a station, the line…; area 0 takes it out)."
+    )]
     async fn update_block(&self, Parameters(p): Parameters<UpdateBlockParams>) -> ToolResult<BlockView> {
         self.edit(|d| d.update_block(p.block, &p.changes))
     }
@@ -788,7 +969,7 @@ impl RailCraftServer {
         description = "Set a turnout or slip (piece id from get_operation's switches) to a position by name (straight, diverging, left, right) or index. Refused when locked, without a decoder address, or with power off."
     )]
     async fn set_switch(&self, Parameters(p): Parameters<SetSwitchStateParams>) -> Result<String, String> {
-        self.operate(|op| op.set_switch(p.piece, &p.position))
+        self.operate(|op| op.set_switch(&p.piece.text(), &p.position))
     }
 
     #[tool(
@@ -803,6 +984,27 @@ impl RailCraftServer {
     )]
     async fn set_function(&self, Parameters(p): Parameters<FunctionParams>) -> Result<String, String> {
         self.operate(|op| op.set_function(&p.loco, &p.function, p.on))
+    }
+
+    #[tool(
+        description = "Put a loco or a set from the collection on a block, its front near the end it faces. It must fit, the block must be free, and operating must be started. A train already placed with that loco is moved."
+    )]
+    async fn place_train(&self, Parameters(p): Parameters<PlaceTrainParams>) -> Result<String, String> {
+        self.operate(|op| op.place_train(&p.train, &p.block, p.facing.as_deref(), p.at))
+    }
+
+    #[tool(
+        description = "Take a train off the layout, waiting or moving: it is stopped first, its destination cancelled, and its blocks and turnouts freed."
+    )]
+    async fn remove_train(&self, Parameters(p): Parameters<TrainParams>) -> Result<String, String> {
+        self.operate(|op| op.remove_train(&p.train))
+    }
+
+    #[tool(
+        description = "Send a placed train to a destination block. It runs the way it faces, sets and locks the turnouts on its route, waits where the way isn't free, and stops in the destination. Driving it by hand cancels the destination. Follow it in get_operation's trains (block, route, waiting) and log."
+    )]
+    async fn send_train(&self, Parameters(p): Parameters<SendTrainParams>) -> Result<String, String> {
+        self.operate(|op| op.send_train(&p.train, &p.destination, p.speed_percent))
     }
 
     // --- Shapes ---

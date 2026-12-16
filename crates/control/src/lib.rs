@@ -13,20 +13,31 @@
 //! publishes a read-only [`Snapshot`] after every change for the UI and
 //! agents to read.
 
+mod blocks;
 mod config;
 mod controller;
 mod handle;
 mod locos;
 mod operation;
+mod sim;
 mod snapshot;
+#[cfg(test)]
+mod testing;
 
+pub use blocks::{BlockGraph, BlockInfo, Link};
 pub use config::{ControlConfig, SwitchConfig};
-pub use controller::{Controller, Refusal, Request};
+pub use controller::{Controller, DEFAULT_SEND_SPEED, Placement, Refusal, Request, Spot};
 pub use handle::ControllerHandle;
-pub use locos::{Loco, LocoFunction, locos_from_collection, parse_address};
+pub use locos::{
+    DEFAULT_LOCO_LENGTH, Loco, LocoFunction, TrainSet, locos_from_collection, model_speed, parse_address,
+    sets_from_collection,
+};
 pub use operation::{
     FunctionView, LocoView, Notify, Operation, OperationView, SharedOperation, StationChoice,
 };
 pub use railcraft_fileformat::OperatingState;
 pub use railcraft_protocols::{Direction, LocoAddress, LocoProtocol, MAX_SPEED};
-pub use snapshot::{FeedbackState, LocoState, LogEntry, LogKind, Power, Snapshot, SwitchState};
+pub use sim::{SharedSim, SimWorld, TrackSimulator};
+pub use snapshot::{
+    BlockState, FeedbackState, LocoState, LogEntry, LogKind, Power, Snapshot, SwitchState, TrainState,
+};

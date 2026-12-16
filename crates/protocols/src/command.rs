@@ -144,6 +144,12 @@ pub enum StationEvent {
         contact: u16,
         occupied: bool,
     },
+    /// A block is occupied or free (from a simulator, which knows blocks;
+    /// real feedback comes as `Feedback` and is mapped to blocks).
+    Occupancy {
+        block: u64,
+        occupied: bool,
+    },
     /// An accessory output was fired and switched off again.
     AccessoryDone {
         protocol: AccessoryProtocol,

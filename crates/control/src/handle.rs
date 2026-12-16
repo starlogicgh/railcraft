@@ -83,6 +83,7 @@ impl ControllerHandle {
                         Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => true,
                         Err(RecvTimeoutError::Timeout) => false,
                     };
+                    controller.tick(start.elapsed());
                     for c in controller.take_commands() {
                         link.send(c);
                     }

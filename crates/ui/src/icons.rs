@@ -16,6 +16,7 @@ pub enum Icon {
     Heights,
     Layers,
     Blocks,
+    Turnout,
     Parts,
     Bench,
     Close,
@@ -105,6 +106,11 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                 0.0,
                 color.gamma_multiply(0.5),
             ));
+        }
+        Icon::Turnout => {
+            // A straight track and a branch leaving it.
+            shapes.push(line(&[(1.5, 12.0), (14.5, 12.0)]));
+            shapes.push(line(&[(1.5, 12.0), (6.5, 11.2), (10.5, 8.6), (14.5, 4.5)]));
         }
         Icon::Parts => {
             for y in [4.0, 8.0, 12.0] {

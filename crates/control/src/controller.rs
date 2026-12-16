@@ -8,6 +8,10 @@ use railcraft_protocols::{Command, Direction, LocoAddress, MAX_SPEED, StationEve
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
+mod trains;
+use trains::Train;
+pub use trains::{DEFAULT_SEND_SPEED, Placement, Spot};
+
 /// How many log entries are kept.
 const LOG_SIZE: usize = 500;
 /// Highest function number (DCC F0–F68).
@@ -35,6 +39,19 @@ pub enum Request {
         function: u8,
         on: bool,
     },
+    /// Put a train on the layout.
+    PlaceTrain(Placement),
+    /// Take a train off the layout (it must stand still).
+    RemoveTrain {
+        key: String,
+    },
+    /// Send a placed train to a block; speed 0..=1000 (default: as it
+    /// runs, or 50 %).
+    SendTrain {
+        key: String,
+        destination: u64,
+        speed: Option<u16>,
+    },
 }
 
 /// Why a request was refused, worded so a person or an agent knows what
@@ -55,8 +72,8 @@ pub enum Refusal {
         position: String,
         available: String,
     },
-    #[error("piece {piece} is locked by {by}")]
-    Locked { piece: u64, by: String },
+    #[error("turnout {name} is locked by {by}")]
+    Locked { piece: u64, name: String, by: String },
     #[error("{0}")]
     Invalid(String),
     #[error("the controller did not answer in time")]
@@ -102,6 +119,14 @@ pub struct Controller {
     names: BTreeMap<LocoAddress, String>,
     outbox: Vec<Command>,
     state_changed: bool,
+    trains: BTreeMap<String, Train>,
+    /// Blocks held by a train (in them, or reserved ahead), by train key.
+    reservations: BTreeMap<u64, String>,
+    /// What the track reports per block.
+    occupancy: BTreeMap<u64, bool>,
+    /// Turnouts to release at a time, once a train has passed them.
+    releases: Vec<(Duration, Vec<u64>)>,
+    last_tick: Duration,
 }
 
 impl Controller {
@@ -125,7 +150,7 @@ impl Controller {
                 )
             })
             .collect();
-        Self {
+        let mut c = Self {
             config,
             station: None,
             power: Power::Unknown,
@@ -138,7 +163,23 @@ impl Controller {
             names: BTreeMap::new(),
             outbox: Vec::new(),
             state_changed: false,
+            trains: BTreeMap::new(),
+            reservations: BTreeMap::new(),
+            occupancy: BTreeMap::new(),
+            releases: Vec::new(),
+            last_tick: Duration::ZERO,
+        };
+        for t in &saved.trains {
+            c.restore_train(t);
         }
+        c.log.clear();
+        c.state_changed = false;
+        c
+    }
+
+    /// The heartbeat: trains are followed and driven safely.
+    pub fn tick(&mut self, now: Duration) {
+        self.tick_trains(now);
     }
 
     /// The layout changed in the designer: take the new switch settings,
@@ -187,6 +228,7 @@ impl Controller {
                 self.outbox.push(Command::Power(on));
                 if !on {
                     self.stop_all(now);
+                    self.stop_trains(now);
                 }
                 // Switching on is logged when the station confirms it.
                 let text = format!("Track power {}.", if on { "on" } else { "off" });
@@ -206,6 +248,10 @@ impl Controller {
                 if speed > MAX_SPEED {
                     return Err(Refusal::Invalid(format!("speed is 0–{MAX_SPEED}, not {speed}")));
                 }
+                // A train on the layout is driven safely.
+                if let Some(key) = self.train_by_loco(loco) {
+                    return self.drive_train(&key, speed, direction, now);
+                }
                 self.loco_changed(loco, Some(speed), Some(direction), "", now);
                 self.outbox.push(Command::LocoSpeed {
                     loco,
@@ -213,6 +259,24 @@ impl Controller {
                     direction,
                 });
                 Ok(format!("{loco}: speed {speed}, {direction:?}.").to_lowercase())
+            }
+            Request::PlaceTrain(p) => {
+                self.check_connected()?;
+                self.place_train(p, now)
+            }
+            Request::RemoveTrain { key } => self.remove_train(&key, now),
+            Request::SendTrain {
+                key,
+                destination,
+                speed,
+            } => {
+                self.check_running()?;
+                if !self.trains.contains_key(&key) {
+                    return Err(Refusal::Invalid(format!(
+                        "{key} is not on the layout; place it on a block first"
+                    )));
+                }
+                self.send_train(&key, destination, speed, now)
             }
             Request::Function { loco, function, on } => {
                 self.check_running()?;
@@ -267,31 +331,17 @@ impl Controller {
         let control = config.control.clone().ok_or(Refusal::NoDecoder(piece))?;
         let outputs = switches::outputs(&control, &config.positions, position);
         let state = self.switches.entry(piece).or_default();
-        if let Some(by) = &state.locked_by {
+        if let Some(by) = state.locked_by.clone() {
             return Err(Refusal::Locked {
                 piece,
-                by: by.clone(),
+                name: self.switch_name(piece),
+                by: self.train_name(&by),
             });
         }
+        let _ = outputs;
         self.check_running()?;
-        let state = self.switches.entry(piece).or_default();
-        state.moving = Some(Moving {
-            target: position,
-            waiting: outputs
-                .iter()
-                .map(|&(address, port)| (control.protocol, address, port))
-                .collect(),
-        });
-        for (address, port) in outputs {
-            self.outbox.push(Command::Accessory {
-                protocol: control.protocol,
-                address,
-                port,
-                duration_ms: control.switch_time_ms,
-            });
-        }
-        self.changed();
-        let text = format!("Switching piece {piece} to {name}.");
+        self.switch_to(piece, position);
+        let text = format!("Switching {} to {name}.", self.switch_name(piece));
         self.log(now, LogKind::Info, text.clone());
         Ok(text)
     }
@@ -361,13 +411,51 @@ impl Controller {
         }
     }
 
+    /// Send the commands that put a switch in a position (no checks).
+    fn switch_to(&mut self, piece: u64, position: usize) {
+        let Some(config) = self.config.switches.get(&piece) else {
+            return;
+        };
+        let Some(control) = config.control.clone() else {
+            return;
+        };
+        let outputs = switches::outputs(&control, &config.positions, position);
+        let state = self.switches.entry(piece).or_default();
+        state.moving = Some(Moving {
+            target: position,
+            waiting: outputs
+                .iter()
+                .map(|&(address, port)| (control.protocol, address, port))
+                .collect(),
+        });
+        for (address, port) in outputs {
+            self.outbox.push(Command::Accessory {
+                protocol: control.protocol,
+                address,
+                port,
+                duration_ms: control.switch_time_ms,
+            });
+        }
+        self.changed();
+    }
+
+    /// How messages call a turnout: its name, else "#<piece id>".
+    pub(crate) fn switch_name(&self, piece: u64) -> String {
+        self.config
+            .switches
+            .get(&piece)
+            .map_or_else(|| format!("#{piece}"), |c| c.display())
+    }
+
     /// Hold a switch for `owner` (a train's route): nobody can switch it
     /// until it is released.
     pub fn lock_switch(&mut self, piece: u64, owner: &str) -> Result<(), Refusal> {
+        let name = self.switch_name(piece);
         let s = self.switches.get_mut(&piece).ok_or(Refusal::NotASwitch(piece))?;
         match &s.locked_by {
             Some(by) if by != owner => Err(Refusal::Locked {
                 piece,
+                name,
                 by: by.clone(),
             }),
             _ => {
@@ -389,6 +477,7 @@ impl Controller {
     fn emergency_stop(&mut self, now: Duration, reason: &str) {
         self.outbox.push(Command::EmergencyStop);
         self.stop_all(now);
+        self.stop_trains(now);
         self.log(now, LogKind::Alarm, format!("{reason}: track power off."));
     }
 
@@ -441,6 +530,7 @@ impl Controller {
                             l.speed = 0;
                         }
                         self.interrupt_switching();
+                        self.stop_trains(now);
                     }
                     self.power = new;
                     self.log(
@@ -472,6 +562,7 @@ impl Controller {
                 address,
                 port,
             } => self.accessory_done((protocol, address, port), now),
+            StationEvent::Occupancy { block, occupied } => self.occupancy(block, occupied, now),
             StationEvent::Failed { command, error } => {
                 self.log(now, LogKind::Warning, format!("{command} failed: {error}"));
             }
@@ -499,7 +590,8 @@ impl Controller {
                 .and_then(|p| self.config.switches.get(&piece)?.positions.get(p))
                 .map_or("?", |p| p.name.as_str())
                 .to_owned();
-            self.log(now, LogKind::Info, format!("Piece {piece} is {name}."));
+            let who = self.switch_name(piece);
+            self.log(now, LogKind::Info, format!("{who} is {name}."));
         }
     }
 
@@ -522,6 +614,7 @@ impl Controller {
                 .iter()
                 .filter_map(|(&piece, s)| Some((piece, s.position?)))
                 .collect(),
+            trains: self.saved_trains(),
         }
     }
 
@@ -543,6 +636,8 @@ impl Controller {
                     let name = |i: usize| c.positions.get(i).map(|p| p.name.clone());
                     SwitchState {
                         piece: c.piece,
+                        name: c.name.clone(),
+                        area: c.area.as_ref().map(|a| a.0.clone()),
                         article: c.article.clone(),
                         positions: c.positions.iter().map(|p| p.name.clone()).collect(),
                         position: s.position.and_then(name),
@@ -579,6 +674,8 @@ impl Controller {
                 })
                 .collect(),
             log: self.log.iter().cloned().collect(),
+            trains: self.train_states(),
+            blocks: self.block_states(),
         }
     }
 
@@ -612,5 +709,7 @@ fn check_loco(loco: LocoAddress) -> Result<(), Refusal> {
     Ok(())
 }
 
+#[cfg(test)]
+mod scenarios;
 #[cfg(test)]
 mod tests;
