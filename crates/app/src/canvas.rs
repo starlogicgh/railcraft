@@ -20,15 +20,17 @@ pub enum Tool {
     Polygon,
     Polyline,
     Text,
+    Module,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 5] = [
+    pub const ALL: [Tool; 6] = [
         Tool::Select,
         Tool::Rect,
         Tool::Polygon,
         Tool::Polyline,
         Tool::Text,
+        Tool::Module,
     ];
 
     pub fn label(self) -> &'static str {
@@ -38,6 +40,7 @@ impl Tool {
             Tool::Polygon => "Polygon (P)",
             Tool::Polyline => "Line (L)",
             Tool::Text => "Text (T)",
+            Tool::Module => "Benchwork module (M)",
         }
     }
 
@@ -48,6 +51,9 @@ impl Tool {
             Tool::Polygon => "Click the corners, double-click or Enter to finish, Esc to cancel",
             Tool::Polyline => "Click the points, double-click or Enter to finish, Esc to cancel",
             Tool::Text => "Click to place a label, then edit its text in the inspector",
+            Tool::Module => {
+                "Drag to draw a benchwork module; it snaps to 10 mm and to the edges of other modules"
+            }
         }
     }
 }
@@ -125,6 +131,33 @@ pub struct CanvasState {
     pub hover: Option<DVec2>,
     /// Piece under the pointer.
     pub hover_piece: Option<u64>,
+    /// A drawn module or one of its legs being dragged.
+    module_drag: Option<ModuleDrag>,
+}
+
+/// What part of a drawn module is being dragged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Grab {
+    Body,
+    Left,
+    Right,
+    Bottom,
+    Top,
+    Leg(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ModuleDrag {
+    id: u64,
+    grab: Grab,
+    /// Where the drag started (world).
+    from: DVec2,
+    min: DVec2,
+    max: DVec2,
+    /// The leg's centre when it started.
+    leg: DVec2,
+    /// Where it is now (snapped).
+    now: (DVec2, DVec2, DVec2),
 }
 
 impl Default for CanvasState {
@@ -141,6 +174,7 @@ impl Default for CanvasState {
             show_benchwork: true,
             hover: None,
             hover_piece: None,
+            module_drag: None,
         }
     }
 }
@@ -154,9 +188,10 @@ impl CanvasState {
 
     /// Cancel a drawing in progress. Returns whether there was one.
     pub fn cancel_draft(&mut self) -> bool {
-        let had = !self.draft.is_empty() || self.drag_from.is_some();
+        let had = !self.draft.is_empty() || self.drag_from.is_some() || self.module_drag.is_some();
         self.draft.clear();
         self.drag_from = None;
+        self.module_drag = None;
         had
     }
 }
@@ -186,6 +221,28 @@ pub enum CanvasEvent {
     },
     ClearSelection,
     AddShape(ShapeGeometry),
+    /// A benchwork module drawn with the module tool.
+    AddModule {
+        min: DVec2,
+        max: DVec2,
+    },
+    SelectModule {
+        id: u64,
+        leg: Option<usize>,
+    },
+    /// A board of the benchwork (index into its parts).
+    SelectPart(usize),
+    /// A drawn module moved or resized.
+    UpdateModule {
+        id: u64,
+        min: DVec2,
+        max: DVec2,
+    },
+    MoveLeg {
+        id: u64,
+        leg: usize,
+        at: DVec2,
+    },
 }
 
 fn c32(c: Color) -> Color32 {
@@ -234,11 +291,170 @@ pub fn show(
     let modifiers = ui.input(|i| i.modifiers);
     let additive = modifiers.shift || modifiers.command;
 
+    // --- Drawn modules: grab, drag and drop -------------------------------------------
+    let drawn = drawn_modules(doc);
+    let module_rects: Vec<(DVec2, DVec2)> = doc
+        .benchwork()
+        .modules
+        .iter()
+        .map(|m| (m.min, m.max))
+        .chain(drawn.iter().map(|d| (d.min, d.max)))
+        .collect();
+    let grab_px = 7.0 / view.scale as f64;
+    let snap_tol = 10.0 / view.scale as f64;
+    let leg_reach = layout.benchwork.leg_size / 2.0 + grab_px;
+    // Shown benchwork layers, topmost first.
+    let bench_layers: Vec<BenchLayer> = if state.show_benchwork {
+        layout
+            .draw_order()
+            .into_iter()
+            .rev()
+            .filter(|l| l.visible)
+            .filter_map(|l| l.generated)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let frame_shown = bench_layers.contains(&BenchLayer::Frame);
+    let pointer_now = response
+        .hover_pos()
+        .or(response.interact_pointer_pos())
+        .map(|p| view.to_world(rect, p));
+    if state.tool == Tool::Select
+        && state.show_benchwork
+        && response.drag_started_by(egui::PointerButton::Primary)
+        && !modifiers.shift
+        && let Some(id) = sel.module
+        && let Some(d) = drawn.iter().find(|d| d.id == id)
+        && let Some(w) = response.interact_pointer_pos().map(|p| view.to_world(rect, p))
+    {
+        let (min, max) = (d.min, d.max);
+        let near = |a: f64, b: f64| (a - b).abs() <= grab_px;
+        let along_y = w.y >= min.y - grab_px && w.y <= max.y + grab_px;
+        let along_x = w.x >= min.x - grab_px && w.x <= max.x + grab_px;
+        let grab = if let Some(i) = d
+            .legs
+            .iter()
+            .position(|l| frame_shown && l.distance(w) <= leg_reach)
+        {
+            Some(Grab::Leg(i))
+        } else if along_y && near(w.x, min.x) {
+            Some(Grab::Left)
+        } else if along_y && near(w.x, max.x) {
+            Some(Grab::Right)
+        } else if along_x && near(w.y, min.y) {
+            Some(Grab::Bottom)
+        } else if along_x && near(w.y, max.y) {
+            Some(Grab::Top)
+        } else if w.cmpge(min).all() && w.cmple(max).all() {
+            Some(Grab::Body)
+        } else {
+            None
+        };
+        if let Some(grab) = grab {
+            let leg = match grab {
+                Grab::Leg(i) => d.legs[i],
+                _ => DVec2::ZERO,
+            };
+            state.module_drag = Some(ModuleDrag {
+                id,
+                grab,
+                from: w,
+                min,
+                max,
+                leg,
+                now: (min, max, leg),
+            });
+        }
+    }
+    if let Some(drag) = &mut state.module_drag
+        && let Some(w) = pointer_now
+    {
+        let others: Vec<&(DVec2, DVec2)> = module_rects
+            .iter()
+            .filter(|r| !(r.0 == drag.min && r.1 == drag.max))
+            .collect();
+        let xs: Vec<f64> = others.iter().flat_map(|r| [r.0.x, r.1.x]).collect();
+        let ys: Vec<f64> = others.iter().flat_map(|r| [r.0.y, r.1.y]).collect();
+        let d = w - drag.from;
+        let (mut min, mut max, mut leg) = (drag.min, drag.max, drag.leg);
+        let smallest = 100.0;
+        match drag.grab {
+            Grab::Body => {
+                let ox = snap_move(min.x + d.x, max.x + d.x, &xs, snap_tol);
+                let oy = snap_move(min.y + d.y, max.y + d.y, &ys, snap_tol);
+                min += d + DVec2::new(ox, oy);
+                max += d + DVec2::new(ox, oy);
+            }
+            Grab::Left => min.x = snap_axis(min.x + d.x, &xs, snap_tol).min(max.x - smallest),
+            Grab::Right => max.x = snap_axis(max.x + d.x, &xs, snap_tol).max(min.x + smallest),
+            Grab::Bottom => min.y = snap_axis(min.y + d.y, &ys, snap_tol).min(max.y - smallest),
+            Grab::Top => max.y = snap_axis(max.y + d.y, &ys, snap_tol).max(min.y + smallest),
+            Grab::Leg(_) => leg = ((leg + d) / 10.0).round() * 10.0,
+        }
+        drag.now = (min, max, leg);
+    }
+    if response.drag_stopped()
+        && let Some(drag) = state.module_drag.take()
+    {
+        let (min, max, leg) = drag.now;
+        match drag.grab {
+            Grab::Leg(i) if leg != drag.leg => events.push(CanvasEvent::MoveLeg {
+                id: drag.id,
+                leg: i,
+                at: leg,
+            }),
+            Grab::Leg(_) => {}
+            _ if (min, max) != (drag.min, drag.max) => events.push(CanvasEvent::UpdateModule {
+                id: drag.id,
+                min,
+                max,
+            }),
+            _ => {}
+        }
+    }
+    // The board on the topmost shown benchwork layer at a point; legs
+    // over beams.
+    let bench = doc.benchwork();
+    let near_part = 4.0 / view.scale as f64;
+    let part_at = |w: DVec2| -> Option<usize> {
+        let near = near_part;
+        for &layer in &bench_layers {
+            let mut hits: Vec<usize> = (0..bench.parts.len())
+                .filter(|&i| {
+                    bench.parts[i].kind.layer() == layer && on_outline(&bench.parts[i].outline, w, near)
+                })
+                .collect();
+            hits.sort_by_key(|&i| bench.parts[i].kind != BenchPartKind::Leg);
+            if let Some(&i) = hits.first() {
+                return Some(i);
+            }
+        }
+        None
+    };
+    // A drawn module at a point, only when none of its boards are shown:
+    // otherwise a click between joists would look like picking the top.
+    let module_at = |w: DVec2| -> Option<(u64, Option<usize>)> {
+        if !state.show_benchwork || !bench_layers.is_empty() {
+            return None;
+        }
+        drawn
+            .iter()
+            .filter(|d| w.cmpge(d.min).all() && w.cmple(d.max).all())
+            .min_by(|a, b| {
+                let area = |d: &DrawnModule| (d.max - d.min).x * (d.max - d.min).y;
+                area(a).total_cmp(&area(b))
+            })
+            .map(|d| (d.id, None))
+    };
+
     // --- Pan and zoom -------------------------------------------------------------
     let pan_button = response.dragged_by(egui::PointerButton::Middle)
         || response.dragged_by(egui::PointerButton::Secondary);
-    let primary_pans =
-        state.tool == Tool::Select && !state.box_select && response.dragged_by(egui::PointerButton::Primary);
+    let primary_pans = state.tool == Tool::Select
+        && !state.box_select
+        && state.module_drag.is_none()
+        && response.dragged_by(egui::PointerButton::Primary);
     if pan_button || primary_pans {
         let d = response.drag_delta();
         view.center.x -= (d.x / view.scale) as f64;
@@ -333,6 +549,10 @@ pub fn show(
                     });
                 } else if let Some(id) = layout.hit_test_shape(w, 4.0 / view.scale as f64) {
                     events.push(CanvasEvent::SelectShape { id: id.0, additive });
+                } else if let Some(i) = part_at(w) {
+                    events.push(CanvasEvent::SelectPart(i));
+                } else if let Some((id, leg)) = module_at(w) {
+                    events.push(CanvasEvent::SelectModule { id, leg });
                 } else if !additive {
                     events.push(CanvasEvent::ClearSelection);
                 }
@@ -374,6 +594,23 @@ pub fn show(
                     }));
                 }
                 state.draft.clear();
+            }
+        }
+        Tool::Module => {
+            let xs: Vec<f64> = module_rects.iter().flat_map(|r| [r.0.x, r.1.x]).collect();
+            let ys: Vec<f64> = module_rects.iter().flat_map(|r| [r.0.y, r.1.y]).collect();
+            let snap = |w: DVec2| DVec2::new(snap_axis(w.x, &xs, snap_tol), snap_axis(w.y, &ys, snap_tol));
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                state.drag_from = response.interact_pointer_pos().map(world_at).map(snap);
+            }
+            if response.drag_stopped()
+                && let (Some(a), Some(b)) = (state.drag_from.take(), pointer_world.map(snap))
+                && (b - a).abs().min_element() >= 100.0
+            {
+                events.push(CanvasEvent::AddModule {
+                    min: a.min(b),
+                    max: a.max(b),
+                });
             }
         }
         Tool::Text => {
@@ -477,6 +714,62 @@ pub fn show(
             doc.benchwork(),
             layout.bench_layer(BenchLayer::Frame),
         );
+    }
+
+    // The selected board.
+    if state.show_benchwork
+        && let Some(p) = sel.part.and_then(|p| bench.parts.get(p.index))
+    {
+        let outline: Vec<Pos2> = p.outline.iter().map(|&q| view.to_screen(rect, q)).collect();
+        painter.add(egui::Shape::closed_line(
+            outline,
+            Stroke::new(2.5, pal().selected),
+        ));
+    }
+    // The selected drawn module, a module being drawn or dragged.
+    if state.show_benchwork {
+        let drag = state.module_drag;
+        // With a board picked only that board is highlighted; the module
+        // shows its outline again while it is being dragged.
+        let dragging = |id: u64| drag.is_some_and(|g| g.id == id);
+        for d in drawn
+            .iter()
+            .filter(|d| sel.module == Some(d.id) && (sel.part.is_none() || dragging(d.id)))
+        {
+            let (min, max, legs) = match drag.filter(|g| g.id == d.id) {
+                Some(g) => {
+                    let mut legs = d.legs.clone();
+                    if let Grab::Leg(i) = g.grab {
+                        legs[i] = g.now.2;
+                    }
+                    (g.now.0, g.now.1, legs)
+                }
+                None => (d.min, d.max, d.legs.clone()),
+            };
+            draw_module_outline(&painter, rect, view, min, max, true, false);
+            let ls = (layout.benchwork.leg_size as f32 * view.scale).max(6.0);
+            for (i, l) in legs.iter().enumerate() {
+                let c = view.to_screen(rect, *l);
+                let r = egui::Rect::from_center_size(c, Vec2::splat(ls + 4.0));
+                if sel.leg == Some(i) {
+                    painter.rect_filled(r, 1.0, pal().selected);
+                } else {
+                    painter.rect_stroke(r, 1.0, Stroke::new(1.5, pal().selected), egui::StrokeKind::Middle);
+                }
+            }
+            if drag.is_some_and(|g| g.id == d.id) {
+                size_label(&painter, rect, view, min, max);
+            }
+        }
+        if state.tool == Tool::Module
+            && let (Some(a), Some(b)) = (state.drag_from, pointer_world)
+        {
+            let xs: Vec<f64> = module_rects.iter().flat_map(|r| [r.0.x, r.1.x]).collect();
+            let ys: Vec<f64> = module_rects.iter().flat_map(|r| [r.0.y, r.1.y]).collect();
+            let b = DVec2::new(snap_axis(b.x, &xs, snap_tol), snap_axis(b.y, &ys, snap_tol));
+            draw_module_outline(&painter, rect, view, a.min(b), a.max(b), false, true);
+            size_label(&painter, rect, view, a.min(b), a.max(b));
+        }
     }
 
     // Overlays: block names, heights, conflicts, open and selected ends.
@@ -906,6 +1199,144 @@ fn offset_polyline(pts: &[DVec2], d: f64) -> Vec<DVec2> {
         .collect()
 }
 
+/// A module drawn by hand, as built: its rectangle and where its legs stand.
+struct DrawnModule {
+    id: u64,
+    min: DVec2,
+    max: DVec2,
+    legs: Vec<DVec2>,
+}
+
+fn drawn_modules(doc: &Document) -> Vec<DrawnModule> {
+    let bench = doc.benchwork();
+    doc.layout()
+        .modules
+        .iter()
+        .map(|d| {
+            let (min, max) = d.rect();
+            let legs = match bench.modules.iter().position(|m| m.drawn == Some(d.id)) {
+                Some(m) => bench
+                    .parts
+                    .iter()
+                    .filter(|p| p.kind == BenchPartKind::Leg && p.module == m)
+                    .map(|p| p.outline.iter().copied().sum::<DVec2>() / p.outline.len() as f64)
+                    .collect(),
+                None => d.legs.iter().flatten().map(|l| min + *l).collect(),
+            };
+            DrawnModule {
+                id: d.id,
+                min,
+                max,
+                legs,
+            }
+        })
+        .collect()
+}
+
+/// Whether `p` is inside an outline, or within `near` of its edge (so thin
+/// boards can be hit zoomed out).
+fn on_outline(outline: &[DVec2], p: DVec2, near: f64) -> bool {
+    let n = outline.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    for i in 0..n {
+        let (a, b) = (outline[i], outline[(i + 1) % n]);
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
+            inside = !inside;
+        }
+        let ab = b - a;
+        let t = ((p - a).dot(ab) / ab.length_squared().max(1e-9)).clamp(0.0, 1.0);
+        if (a + ab * t).distance(p) <= near {
+            return true;
+        }
+    }
+    inside
+}
+
+/// A coordinate snapped to the nearest edge within `tol`, else to 10 mm.
+fn snap_axis(v: f64, edges: &[f64], tol: f64) -> f64 {
+    edges
+        .iter()
+        .copied()
+        .filter(|e| (e - v).abs() <= tol)
+        .min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs()))
+        .unwrap_or_else(|| (v / 10.0).round() * 10.0)
+}
+
+/// How far to shift a span (lo..hi) being moved so one of its sides lands
+/// on a nearby edge, else so `lo` lands on 10 mm.
+fn snap_move(lo: f64, hi: f64, edges: &[f64], tol: f64) -> f64 {
+    edges
+        .iter()
+        .flat_map(|&e| [e - lo, e - hi])
+        .filter(|o| o.abs() <= tol)
+        .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+        .unwrap_or_else(|| (lo / 10.0).round() * 10.0 - lo)
+}
+
+fn draw_module_outline(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    view: &View,
+    min: DVec2,
+    max: DVec2,
+    handles: bool,
+    fill: bool,
+) {
+    let color = pal().selected;
+    let (a, b) = (
+        view.to_screen(rect, DVec2::new(min.x, max.y)),
+        view.to_screen(rect, DVec2::new(max.x, min.y)),
+    );
+    let r = egui::Rect::from_two_pos(a, b);
+    // A selected module is only outlined, so it isn't mistaken for its
+    // table top; one being drawn is filled lightly.
+    if fill {
+        painter.rect_filled(r, 0.0, color.gamma_multiply(0.08));
+    }
+    let width = if fill { 2.0 } else { 1.5 };
+    painter.add(egui::Shape::dashed_line(
+        &[
+            r.left_top(),
+            r.right_top(),
+            r.right_bottom(),
+            r.left_bottom(),
+            r.left_top(),
+        ],
+        Stroke::new(width, color),
+        8.0,
+        4.0,
+    ));
+    if handles {
+        for c in [
+            r.left_center(),
+            r.right_center(),
+            r.center_top(),
+            r.center_bottom(),
+        ] {
+            painter.rect_filled(egui::Rect::from_center_size(c, Vec2::splat(8.0)), 1.0, color);
+        }
+    }
+}
+
+/// "1200 × 600 mm" above a module being drawn or dragged.
+fn size_label(painter: &egui::Painter, rect: egui::Rect, view: &View, min: DVec2, max: DVec2) {
+    let size = max - min;
+    let at = view.to_screen(rect, DVec2::new((min.x + max.x) / 2.0, max.y)) - Vec2::new(0.0, 8.0);
+    let galley = painter.layout_no_wrap(
+        format!("{:.0} × {:.0} mm", size.x, size.y),
+        FontId::proportional(12.0),
+        Color32::WHITE,
+    );
+    let r = Align2::CENTER_BOTTOM
+        .anchor_size(at, galley.size())
+        .expand2(Vec2::new(5.0, 2.0));
+    painter.rect_filled(r, 3.0, pal().selected);
+    painter.galley(r.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
+}
+
 fn draw_grid(painter: &egui::Painter, rect: egui::Rect, view: &View) {
     // 100 mm grid, thinned out when zoomed far out.
     let mut step = 100.0;
@@ -962,5 +1393,51 @@ mod tests {
             .map(|t| ((l[t[1]] - l[t[0]]).perp_dot(l[t[2]] - l[t[0]]) / 2.0).abs())
             .sum();
         assert!((area - 3.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod module_snap_tests {
+    use super::*;
+
+    #[test]
+    fn edges_snap_to_nearby_module_edges_else_to_10_mm() {
+        let edges = [1000.0, 1650.0];
+        assert_eq!(
+            snap_axis(1004.0, &edges, 8.0),
+            1000.0,
+            "onto the neighbour's edge"
+        );
+        assert_eq!(snap_axis(1014.0, &edges, 8.0), 1010.0, "out of reach: 10 mm grid");
+        assert_eq!(snap_axis(-96.0, &[], 8.0), -100.0);
+    }
+
+    #[test]
+    fn thin_boards_are_hit_inside_or_near_their_edge() {
+        // An 18 mm wide beam along x.
+        let beam = [
+            DVec2::new(0.0, 0.0),
+            DVec2::new(1000.0, 0.0),
+            DVec2::new(1000.0, 18.0),
+            DVec2::new(0.0, 18.0),
+        ];
+        assert!(on_outline(&beam, DVec2::new(500.0, 9.0), 0.0), "inside");
+        assert!(
+            on_outline(&beam, DVec2::new(500.0, 25.0), 8.0),
+            "near enough zoomed out"
+        );
+        assert!(!on_outline(&beam, DVec2::new(500.0, 40.0), 8.0));
+        assert!(!on_outline(&beam, DVec2::new(1100.0, 9.0), 8.0));
+    }
+
+    #[test]
+    fn a_moved_module_lands_against_its_neighbour() {
+        // A module 0..500 dragged to 497..997: its right side is near
+        // the neighbour's left edge at 1000, so it shifts 3 mm.
+        assert_eq!(snap_move(497.0, 997.0, &[1000.0], 8.0), 3.0);
+        // Its left side near 1000 instead.
+        assert_eq!(snap_move(1005.0, 1505.0, &[1000.0], 8.0), -5.0);
+        // Nothing near: its left side on 10 mm.
+        assert_eq!(snap_move(123.0, 623.0, &[1000.0], 8.0), -3.0);
     }
 }

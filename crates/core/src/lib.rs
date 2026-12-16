@@ -14,8 +14,8 @@ pub use glam;
 
 pub use autoconnect::{Fill, FillOptions, FillPart, FillStep, plan_fill};
 pub use benchwork::{
-    BenchLayer, BenchPart, BenchPartKind, BenchStyle, BenchWarning, Benchwork, BenchworkSettings, CutLine,
-    Module, TrackInfo, TrackbedMode,
+    BenchLayer, BenchModule, BenchPart, BenchPartKind, BenchStyle, BenchWarning, Benchwork,
+    BenchworkSettings, CutLine, Module, TrackInfo, TrackbedMode,
 };
 pub use geometry::{Connector, PieceGeometry, Pose, Segment, Slips, TrackPath};
 pub use heights::{HeightConflict, HeightReport};

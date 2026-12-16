@@ -10,7 +10,7 @@ use eframe::egui::{self, Margin, RichText};
 use icons::Icon;
 use railcraft_core::{LayerId, glam::DVec2, snap::free_connectors};
 use railcraft_core::{PieceGeometry, Pose};
-use railcraft_document::{ConnectionPlan, Document, EndRef, ShapeStyle, SharedDocument};
+use railcraft_document::{ConnectionPlan, Document, EndRef, ModuleChanges, ShapeStyle, SharedDocument};
 use railcraft_mcp::{DEFAULT_PORT, RailCraftServer, serve_http};
 use selection::{Selection, first_open_end};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -257,6 +257,23 @@ impl RailCraftApp {
     /// Delete the selection, then select the end it freed, so pressing
     /// Delete again keeps removing track piece by piece.
     fn delete_selected(&mut self, doc: &mut Document) {
+        if let Some(id) = self.sel.module {
+            match self.sel.leg {
+                Some(leg) => {
+                    let result = doc.remove_leg(id, leg);
+                    if self.report(result).is_some() {
+                        self.sel.leg = None;
+                    }
+                }
+                None => {
+                    let result = doc.delete_module(id);
+                    if self.report(result).is_some() {
+                        self.sel.clear();
+                    }
+                }
+            }
+            return;
+        }
         let pieces: Vec<u64> = self.sel.pieces.iter().copied().collect();
         let shapes: Vec<u64> = self.sel.shapes.iter().copied().collect();
         let mut next = None;
@@ -368,8 +385,7 @@ impl RailCraftApp {
                 .filter(|s| l.is_editable(s.layer))
                 .map(|s| s.id.0)
                 .collect(),
-            end: None,
-            other_end: None,
+            ..Default::default()
         };
     }
 
@@ -377,6 +393,36 @@ impl RailCraftApp {
         doc.new_layout("Untitled");
         self.sel.clear();
         self.canvas.view = canvas::View::default();
+    }
+
+    /// What was clicked on the plan makes its layer the current one in the
+    /// Layers pane (and, for track and drawings, where new items go).
+    fn follow_selection_layer(&mut self, doc: &Document) {
+        let l = doc.layout();
+        let layer = if let Some(p) = self.sel.part {
+            l.bench_layer(p.kind.layer()).map(|x| x.id)
+        } else if let Some(&id) = self.sel.pieces.iter().next() {
+            l.piece(railcraft_core::PieceId(id)).map(|p| p.layer)
+        } else if let Some(&id) = self.sel.shapes.iter().next() {
+            l.shape(railcraft_core::ShapeId(id)).map(|s| s.layer)
+        } else if self.sel.module.is_some() {
+            l.bench_layer(railcraft_core::BenchLayer::Frame).map(|x| x.id)
+        } else {
+            None
+        };
+        let Some(id) = layer else {
+            return;
+        };
+        self.layer_sel = Some(id.0);
+        if let Some(layer) = l.layer(id)
+            && layer.generated.is_none()
+        {
+            if layer.kind.holds_track() {
+                self.active_track = Some(id.0);
+            } else {
+                self.active_drawing = Some(id.0);
+            }
+        }
     }
 
     fn apply_canvas_event(&mut self, doc: &mut Document, event: CanvasEvent) {
@@ -419,6 +465,73 @@ impl RailCraftApp {
                 self.sel.end = None;
             }
             CanvasEvent::ClearSelection => self.sel.clear(),
+            CanvasEvent::AddModule { min, max } => {
+                let enabled = doc.layout().benchwork.enabled;
+                let result = doc.create_module(None, min.x, min.y, max.x, max.y);
+                if let Some(m) = self.report(result) {
+                    self.sel = Selection::module(m.id.expect("drawn"), None);
+                    self.canvas.show_benchwork = true;
+                    self.dock.show(Pane::Properties);
+                    if !enabled {
+                        self.message =
+                            Some("The benchwork is switched on: the module is built under the track.".into());
+                    }
+                }
+            }
+            CanvasEvent::SelectPart(index) => {
+                let bench = doc.benchwork();
+                let Some(part) = bench.parts.get(index) else {
+                    return;
+                };
+                let drawn = bench.modules.get(part.module).and_then(|m| m.drawn);
+                // A leg of a drawn module is also that leg, to move or remove.
+                let leg = (part.kind == railcraft_core::BenchPartKind::Leg)
+                    .then(|| {
+                        bench
+                            .parts
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| {
+                                p.kind == railcraft_core::BenchPartKind::Leg && p.module == part.module
+                            })
+                            .position(|(i, _)| i == index)
+                    })
+                    .flatten();
+                self.sel = Selection {
+                    module: drawn,
+                    leg: drawn.and(leg),
+                    part: Some(selection::PartRef {
+                        index,
+                        kind: part.kind,
+                        at: selection::centre(&part.outline),
+                    }),
+                    ..Default::default()
+                };
+                self.dock.show(Pane::Properties);
+            }
+            CanvasEvent::SelectModule { id, leg } => {
+                self.sel = Selection::module(id, leg);
+                self.dock.show(Pane::Properties);
+            }
+            CanvasEvent::UpdateModule { id, min, max } => {
+                let result = doc.update_module(
+                    id,
+                    &ModuleChanges {
+                        x1: Some(min.x),
+                        y1: Some(min.y),
+                        x2: Some(max.x),
+                        y2: Some(max.y),
+                        ..Default::default()
+                    },
+                );
+                self.report(result);
+            }
+            CanvasEvent::MoveLeg { id, leg, at } => {
+                let result = doc.move_leg(id, leg, at.x, at.y);
+                if self.report(result).is_some() {
+                    self.sel = Selection::module(id, Some(leg));
+                }
+            }
             CanvasEvent::AddShape(geometry) => {
                 let result = doc.add_shape(self.active_drawing, &geometry, &ShapeStyle::default());
                 if let Some(shape) = self.report(result) {
@@ -461,6 +574,7 @@ impl RailCraftApp {
                 plain(egui::Key::L),
                 plain(egui::Key::T),
                 plain(egui::Key::Num3),
+                plain(egui::Key::M),
             ]
         });
         let [
@@ -481,6 +595,7 @@ impl RailCraftApp {
             l,
             t,
             three_d,
+            m,
         ] = keys;
         if three_d {
             self.toggle_3d();
@@ -530,6 +645,7 @@ impl RailCraftApp {
             (p, Tool::Polygon),
             (l, Tool::Polyline),
             (t, Tool::Text),
+            (m, Tool::Module),
         ] {
             if pressed {
                 self.canvas.set_tool(tool);
@@ -818,6 +934,7 @@ impl RailCraftApp {
                     Tool::Polygon => Icon::Polygon,
                     Tool::Polyline => Icon::Line,
                     Tool::Text => Icon::Text,
+                    Tool::Module => Icon::Module,
                 };
                 if icons::button(ui, icon, self.canvas.tool == tool, 30.0, tool.label()).clicked() {
                     self.canvas.set_tool(tool);
@@ -1120,6 +1237,7 @@ impl eframe::App for RailCraftApp {
             .inner;
         for event in events {
             self.apply_canvas_event(&mut doc, event);
+            self.follow_selection_layer(&doc);
         }
 
         drop(doc);

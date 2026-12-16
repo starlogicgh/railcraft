@@ -614,3 +614,59 @@ fn exports_the_model() {
     ));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn legs_placed_by_hand_stay_put_when_an_edge_moves() {
+    let mut doc = Document::new();
+    let mut last = add(&mut doc, "marklin-c", "24188", None);
+    for _ in 0..3 {
+        last = add(&mut doc, "marklin-c", "24188", end(last.id, 1));
+    }
+    let m = doc
+        .create_module(Some("Shelf"), -100.0, -150.0, 800.0, 150.0)
+        .unwrap();
+    let id = m.id.unwrap();
+    let moved = doc.move_leg(id, 1, 300.0, 100.0).unwrap();
+    assert!(moved.legs.contains(&[300.0, 100.0]), "{:?}", moved.legs);
+    // The left edge moves out by 200 mm; the legs stay where they stand.
+    let wider = doc
+        .update_module(
+            id,
+            &ModuleChanges {
+                x1: Some(-300.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(wider.x1, -300.0);
+    assert_eq!(wider.legs, moved.legs);
+    // A style and height of its own, and back to the layout's.
+    let own = doc
+        .update_module(
+            id,
+            &ModuleChanges {
+                style: Some(ModuleStyle::OpenGrid),
+                top_height: Some(850.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        (own.style, own.top_height, own.own_style),
+        (benchwork::BenchStyle::OpenGrid, 850.0, true)
+    );
+    let back = doc
+        .update_module(
+            id,
+            &ModuleChanges {
+                style: Some(ModuleStyle::Layout),
+                top_height: Some(0.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!back.own_style && !back.own_height);
+    assert_eq!(back.top_height, doc.layout().benchwork.top_height);
+    // Saved with the layout.
+    assert_eq!(doc.layout().modules[0].legs.as_ref().map(Vec::len), Some(4));
+}

@@ -18,6 +18,7 @@ pub enum Icon {
     Blocks,
     Parts,
     Bench,
+    Module,
     Close,
     Eye,
     EyeOff,
@@ -57,6 +58,17 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             ));
         }
         Icon::Rect => shapes.push(closed(&[(2.5, 4.0), (13.5, 4.0), (13.5, 12.0), (2.5, 12.0)])),
+        Icon::Module => {
+            // A board seen from above, with a leg in each corner.
+            shapes.push(closed(&[(1.5, 3.5), (14.5, 3.5), (14.5, 12.5), (1.5, 12.5)]));
+            for (x, y) in [(3.5, 5.5), (12.5, 5.5), (3.5, 10.5), (12.5, 10.5)] {
+                shapes.push(Shape::rect_filled(
+                    Rect::from_center_size(p(x, y), vec2(2.2, 2.2) * s),
+                    0.0,
+                    color,
+                ));
+            }
+        }
         Icon::Polygon => shapes.push(closed(&[
             (8.0, 2.5),
             (13.8, 6.6),

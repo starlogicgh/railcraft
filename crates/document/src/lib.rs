@@ -43,6 +43,14 @@ pub enum OpError {
     UnknownBlock(u64),
     #[error("no shape with id {0}; get_layout lists the shapes")]
     UnknownShape(u64),
+    #[error(
+        "no module drawn by hand with id {0}; get_benchwork lists the modules (generated ones have no id)"
+    )]
+    UnknownModule(u64),
+    #[error("module {module} has no leg {leg} (it has {count}); get_benchwork lists them")]
+    UnknownLeg { module: u64, leg: usize, count: usize },
+    #[error("invalid module: {0}")]
+    InvalidModule(String),
     #[error("piece {piece} has no connector {connector} (it has {count})")]
     UnknownConnector {
         piece: u64,
@@ -843,17 +851,7 @@ impl Document {
         let module_name = |m: usize| b.modules.get(m).map(|m| m.name.clone()).unwrap_or_default();
         BenchworkView {
             settings,
-            modules: b
-                .modules
-                .iter()
-                .map(|m| ModuleView {
-                    name: m.name.clone(),
-                    x1: round(m.min.x),
-                    y1: round(m.min.y),
-                    x2: round(m.max.x),
-                    y2: round(m.max.y),
-                })
-                .collect(),
+            modules: (0..b.modules.len()).map(|m| self.module_view_at(m)).collect(),
             parts: include_parts.then(|| {
                 b.parts
                     .iter()
@@ -906,6 +904,285 @@ impl Document {
         }
     }
 
+    /// A built module, as an agent or the panel sees it.
+    fn module_view_at(&self, m: usize) -> ModuleView {
+        let module = &self.bench.modules[m];
+        let drawn = module.drawn.and_then(|id| self.layout.module(id));
+        ModuleView {
+            id: module.drawn,
+            name: module.name.clone(),
+            x1: round(module.min.x),
+            y1: round(module.min.y),
+            x2: round(module.max.x),
+            y2: round(module.max.y),
+            top_height: round(module.top_height),
+            style: module.style,
+            own_height: drawn.is_some_and(|d| d.top_height.is_some()),
+            own_style: drawn.is_some_and(|d| d.style.is_some()),
+            legs: self
+                .bench
+                .parts
+                .iter()
+                .filter(|p| p.kind == benchwork::BenchPartKind::Leg && p.module == m)
+                .map(|p| {
+                    let c = p.outline.iter().copied().sum::<railcraft_core::glam::DVec2>()
+                        / p.outline.len() as f64;
+                    [round(c.x), round(c.y)]
+                })
+                .collect(),
+            legs_by_hand: module.legs.is_some(),
+        }
+    }
+
+    /// A module drawn by hand, as built.
+    pub fn module_view(&self, id: u64) -> Result<ModuleView, OpError> {
+        let d = self.layout.module(id).ok_or(OpError::UnknownModule(id))?;
+        match self.bench.modules.iter().position(|m| m.drawn == Some(id)) {
+            Some(m) => Ok(self.module_view_at(m)),
+            // Not built (benchwork off): what is drawn.
+            None => {
+                let (min, max) = d.rect();
+                let s = &self.layout.benchwork;
+                Ok(ModuleView {
+                    id: Some(id),
+                    name: d.name.clone(),
+                    x1: round(min.x),
+                    y1: round(min.y),
+                    x2: round(max.x),
+                    y2: round(max.y),
+                    top_height: round(d.top_height.unwrap_or(s.top_height)),
+                    style: d.style.unwrap_or(s.style),
+                    own_height: d.top_height.is_some(),
+                    own_style: d.style.is_some(),
+                    legs: d
+                        .legs
+                        .iter()
+                        .flatten()
+                        .map(|p| [round(min.x + p.x), round(min.y + p.y)])
+                        .collect(),
+                    legs_by_hand: d.legs.is_some(),
+                })
+            }
+        }
+    }
+
+    fn check_module_rect(
+        &self,
+        min: railcraft_core::glam::DVec2,
+        max: railcraft_core::glam::DVec2,
+    ) -> Result<(), OpError> {
+        let s = &self.layout.benchwork;
+        let smallest = 2.0 * s.timber_thickness + s.leg_size + 20.0;
+        let size = (max - min).abs();
+        if !(size.x.is_finite() && size.y.is_finite()) || size.x < smallest || size.y < smallest {
+            return Err(OpError::InvalidModule(format!(
+                "a module must be at least {smallest:.0} mm each way (it is {:.0} × {:.0})",
+                size.x, size.y
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_module_name(&self, name: &str, except: Option<u64>) -> Result<(), OpError> {
+        if name.trim().is_empty() {
+            return Err(OpError::InvalidModule("a module needs a name".into()));
+        }
+        if self
+            .layout
+            .modules
+            .iter()
+            .any(|m| Some(m.id) != except && m.name.eq_ignore_ascii_case(name.trim()))
+        {
+            return Err(OpError::InvalidModule(format!(
+                "there is already a module called {}",
+                name.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Draw a benchwork module: a rectangle between two corners, mm. It
+    /// switches the benchwork on. Name: "Module n" when left out.
+    pub fn create_module(
+        &mut self,
+        name: Option<&str>,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+    ) -> Result<ModuleView, OpError> {
+        use railcraft_core::glam::DVec2;
+        let (a, b) = (DVec2::new(x1, y1), DVec2::new(x2, y2));
+        self.check_module_rect(a, b)?;
+        let name = match name {
+            Some(n) => {
+                self.check_module_name(n, None)?;
+                n.trim().to_owned()
+            }
+            None => {
+                let mut n = self.layout.modules.len() + 1;
+                while self
+                    .layout
+                    .modules
+                    .iter()
+                    .any(|m| m.name == format!("Module {n}"))
+                {
+                    n += 1;
+                }
+                format!("Module {n}")
+            }
+        };
+        let id = self.layout.add_module(name, a, b);
+        self.layout.benchwork.enabled = true;
+        self.layout.sync_bench_layers();
+        self.changed();
+        self.module_view(id)
+    }
+
+    pub fn update_module(&mut self, id: u64, c: &ModuleChanges) -> Result<ModuleView, OpError> {
+        use railcraft_core::glam::DVec2;
+        let d = self.layout.module(id).ok_or(OpError::UnknownModule(id))?.clone();
+        if let Some(n) = &c.name {
+            self.check_module_name(n, Some(id))?;
+        }
+        let (min, max) = d.rect();
+        let a = DVec2::new(c.x1.unwrap_or(min.x), c.y1.unwrap_or(min.y));
+        let b = DVec2::new(c.x2.unwrap_or(max.x), c.y2.unwrap_or(max.y));
+        self.check_module_rect(a, b)?;
+        if let Some(h) = c.top_height
+            && h != 0.0
+            && !(100.0..=3000.0).contains(&h)
+        {
+            return Err(OpError::InvalidModule(format!(
+                "a height of {h} mm is out of range (100 to 3000; 0 for the layout's)"
+            )));
+        }
+        // Legs placed by hand stay where they stand on the floor when an
+        // edge moves.
+        let (new_min, new_max) = (a.min(b), a.max(b));
+        let m = self.layout.module_mut(id).expect("checked");
+        if let Some(n) = &c.name {
+            m.name = n.trim().to_owned();
+        }
+        if let Some(legs) = &mut m.legs {
+            for l in legs.iter_mut() {
+                *l = *l + min - new_min;
+            }
+        }
+        (m.min, m.max) = (new_min, new_max);
+        if let Some(h) = c.top_height {
+            m.top_height = (h != 0.0).then_some(h);
+        }
+        match c.style {
+            Some(ModuleStyle::Table) => m.style = Some(benchwork::BenchStyle::Table),
+            Some(ModuleStyle::OpenGrid) => m.style = Some(benchwork::BenchStyle::OpenGrid),
+            Some(ModuleStyle::Layout) => m.style = None,
+            None => {}
+        }
+        if c.auto_legs == Some(true) {
+            m.legs = None;
+        }
+        self.changed();
+        self.module_view(id)
+    }
+
+    /// Remove a module drawn by hand (the track stays; it is filled in or
+    /// flagged again).
+    pub fn delete_module(&mut self, id: u64) -> Result<(), OpError> {
+        self.layout.module(id).ok_or(OpError::UnknownModule(id))?;
+        self.layout.modules.retain(|m| m.id != id);
+        self.changed();
+        Ok(())
+    }
+
+    /// Turn the generated modules into drawn ones, to adjust them by hand.
+    /// Returns the new drawn modules.
+    pub fn modules_from_generated(&mut self) -> Result<Vec<ModuleView>, OpError> {
+        if !self.layout.benchwork.enabled {
+            return Err(OpError::InvalidModule(
+                "the benchwork is off: switch it on with set_benchwork first".into(),
+            ));
+        }
+        let generated: Vec<benchwork::Module> = self
+            .bench
+            .modules
+            .iter()
+            .filter(|m| m.drawn.is_none())
+            .cloned()
+            .collect();
+        let mut ids = Vec::new();
+        for g in generated {
+            let mut name = g.name.clone();
+            let mut n = 1;
+            while self
+                .layout
+                .modules
+                .iter()
+                .any(|m| m.name.eq_ignore_ascii_case(&name))
+            {
+                n += 1;
+                name = format!("{} ({n})", g.name);
+            }
+            ids.push(self.layout.add_module(name, g.min, g.max));
+        }
+        self.changed();
+        ids.into_iter().map(|id| self.module_view(id)).collect()
+    }
+
+    /// The legs of a module as a list to edit by hand: as placed, or where
+    /// the automatic ones stand now. Relative to the module's corner.
+    fn legs_by_hand(&self, id: u64) -> Result<Vec<railcraft_core::glam::DVec2>, OpError> {
+        let d = self.layout.module(id).ok_or(OpError::UnknownModule(id))?;
+        if let Some(l) = &d.legs {
+            return Ok(l.clone());
+        }
+        let (min, _) = d.rect();
+        let view = self.module_view(id)?;
+        Ok(view
+            .legs
+            .iter()
+            .map(|p| railcraft_core::glam::DVec2::new(p[0], p[1]) - min)
+            .collect())
+    }
+
+    fn set_legs(&mut self, id: u64, legs: Vec<railcraft_core::glam::DVec2>) -> Result<ModuleView, OpError> {
+        self.layout.module_mut(id).ok_or(OpError::UnknownModule(id))?.legs = Some(legs);
+        self.changed();
+        self.module_view(id)
+    }
+
+    /// Add a leg at (x, y), layout mm. The module's legs are placed by hand
+    /// from then on.
+    pub fn add_leg(&mut self, module: u64, x: f64, y: f64) -> Result<ModuleView, OpError> {
+        let mut legs = self.legs_by_hand(module)?;
+        let (min, _) = self.layout.module(module).expect("checked").rect();
+        legs.push(railcraft_core::glam::DVec2::new(x, y) - min);
+        self.set_legs(module, legs)
+    }
+
+    /// Move leg `leg` (its index in get_benchwork) to (x, y), layout mm.
+    pub fn move_leg(&mut self, module: u64, leg: usize, x: f64, y: f64) -> Result<ModuleView, OpError> {
+        let mut legs = self.legs_by_hand(module)?;
+        let count = legs.len();
+        let (min, _) = self.layout.module(module).expect("checked").rect();
+        *legs
+            .get_mut(leg)
+            .ok_or(OpError::UnknownLeg { module, leg, count })? =
+            railcraft_core::glam::DVec2::new(x, y) - min;
+        self.set_legs(module, legs)
+    }
+
+    /// Leave out leg `leg` (its index in get_benchwork).
+    pub fn remove_leg(&mut self, module: u64, leg: usize) -> Result<ModuleView, OpError> {
+        let mut legs = self.legs_by_hand(module)?;
+        let count = legs.len();
+        if leg >= count {
+            return Err(OpError::UnknownLeg { module, leg, count });
+        }
+        legs.remove(leg);
+        self.set_legs(module, legs)
+    }
+
     /// Change how the benchwork is built (and switch it on or off).
     pub fn set_benchwork(&mut self, c: BenchworkChanges) -> Result<BenchworkView, OpError> {
         let mut s = self.layout.benchwork;
@@ -917,6 +1194,9 @@ impl Document {
         }
         if let Some(v) = c.trackbed {
             s.trackbed = v;
+        }
+        if let Some(v) = c.fill_rest {
+            s.fill_rest = v;
         }
         let sizes: [(&str, Option<f64>, &mut f64, f64); 16] = [
             ("top_height", c.top_height, &mut s.top_height, 100.0),

@@ -329,6 +329,9 @@ pub struct Layout {
     /// How to build the benchwork (generated from the track; not stored).
     #[serde(default)]
     pub benchwork: crate::benchwork::BenchworkSettings,
+    /// Benchwork modules drawn by hand.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules: Vec<crate::benchwork::BenchModule>,
     next_id: u64,
 }
 
@@ -343,6 +346,29 @@ impl Layout {
         layout.add_layer("Track", LayerKind::Track, Color::rgb(120, 130, 142));
         layout.add_layer("Scenery", LayerKind::Above, Color::rgb(90, 143, 78));
         layout
+    }
+
+    /// Draw a benchwork module; returns its id.
+    pub fn add_module(&mut self, name: impl Into<String>, min: DVec2, max: DVec2) -> u64 {
+        let id = self.next();
+        self.modules.push(crate::benchwork::BenchModule {
+            id,
+            name: name.into(),
+            min: min.min(max),
+            max: min.max(max),
+            top_height: None,
+            style: None,
+            legs: None,
+        });
+        id
+    }
+
+    pub fn module(&self, id: u64) -> Option<&crate::benchwork::BenchModule> {
+        self.modules.iter().find(|m| m.id == id)
+    }
+
+    pub fn module_mut(&mut self, id: u64) -> Option<&mut crate::benchwork::BenchModule> {
+        self.modules.iter_mut().find(|m| m.id == id)
     }
 
     fn next(&mut self) -> u64 {
@@ -364,6 +390,7 @@ impl Layout {
             .chain(self.layers.iter().map(|l| l.id.0))
             .chain(self.blocks.iter().map(|b| b.id.0))
             .chain(self.shapes.iter().map(|s| s.id.0))
+            .chain(self.modules.iter().map(|m| m.id))
             .max()
             .unwrap_or(0);
         self.next_id = self.next_id.max(max_id + 1);

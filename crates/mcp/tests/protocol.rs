@@ -69,6 +69,13 @@ async fn agent_builds_a_siding() {
         "connect_ends",
         "get_benchwork",
         "set_benchwork",
+        "create_module",
+        "update_module",
+        "delete_module",
+        "modules_from_generated",
+        "add_leg",
+        "move_leg",
+        "remove_leg",
         "export_model",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}: {names:?}");
@@ -399,6 +406,185 @@ async fn agent_generates_benchwork() {
 
     let bad = call(&client, "set_benchwork", json!({"max_module_width": 5000})).await;
     assert_eq!(bad.is_error, Some(true));
+    client.cancel().await.ok();
+}
+
+#[tokio::test]
+async fn agent_draws_benchwork_modules() {
+    let doc = Document::new().shared();
+    let client = connect(doc.clone()).await;
+    // 8 straights along x: 0 to 1506.4 mm.
+    let mut last = structured(
+        &call(
+            &client,
+            "add_piece",
+            json!({"system": "marklin-c", "article": "24188"}),
+        )
+        .await,
+    )["id"]
+        .as_u64()
+        .unwrap();
+    for _ in 0..7 {
+        let r = call(
+            &client,
+            "add_piece",
+            json!({"system": "marklin-c", "article": "24188", "attach_to": {"piece": last, "connector": 1}}),
+        )
+        .await;
+        last = structured(&r)["id"].as_u64().unwrap();
+    }
+    let error = |r: &CallToolResult| {
+        assert_eq!(r.is_error, Some(true), "{r:?}");
+        format!("{:?}", r.content)
+    };
+
+    // Two modules, the joint at x = 800 (say, to fit the car).
+    let station = call(
+        &client,
+        "create_module",
+        json!({"name": "Station", "x1": -100, "y1": -150, "x2": 800, "y2": 150}),
+    )
+    .await;
+    let station = structured(&station).clone();
+    let station_id = station["id"].as_u64().unwrap();
+    assert_eq!(station["legs"].as_array().unwrap().len(), 4, "{station}");
+    let r = call(
+        &client,
+        "create_module",
+        json!({"name": "station", "x1": 800, "y1": -150, "x2": 1610, "y2": 150}),
+    )
+    .await;
+    assert!(error(&r).contains("already a module called station"));
+    let r = call(
+        &client,
+        "create_module",
+        json!({"x1": 800, "y1": -150, "x2": 850, "y2": 150}),
+    )
+    .await;
+    assert!(error(&r).contains("at least"));
+    let line = call(
+        &client,
+        "create_module",
+        json!({"x1": 800, "y1": -150, "x2": 1610, "y2": 150}),
+    )
+    .await;
+    let line = structured(&line).clone();
+    assert_eq!(line["name"], json!("Module 2"));
+    let line_id = line["id"].as_u64().unwrap();
+
+    let bench = structured(&call(&client, "get_benchwork", json!({})).await).clone();
+    assert_eq!(
+        bench["settings"]["enabled"],
+        json!(true),
+        "drawing a module switches it on"
+    );
+    let names: Vec<&str> = bench["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Station", "Module 2"], "nothing left to generate");
+    assert_eq!(bench["warnings"], json!([]));
+
+    // Lowered by 100 mm: the track on it gets roadbed on risers.
+    let r = call(
+        &client,
+        "update_module",
+        json!({"module": line_id, "name": "Line", "top_height": 900}),
+    )
+    .await;
+    let r = structured(&r).clone();
+    assert_eq!(
+        (
+            r["name"].clone(),
+            r["top_height"].clone(),
+            r["own_height"].clone()
+        ),
+        (json!("Line"), json!(900.0), json!(true))
+    );
+    let bench = structured(&call(&client, "get_benchwork", json!({})).await).clone();
+    let kinds: Vec<&str> = bench["cut_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["kind"].as_str().unwrap())
+        .collect();
+    assert!(
+        kinds.contains(&"riser") && kinds.contains(&"roadbed"),
+        "{kinds:?}"
+    );
+
+    // Legs: move one away from a radiator, leave one out, add one.
+    let moved = call(
+        &client,
+        "move_leg",
+        json!({"module": station_id, "leg": 0, "x": 200, "y": -100}),
+    )
+    .await;
+    let moved = structured(&moved).clone();
+    assert_eq!(moved["legs_by_hand"], json!(true));
+    assert_eq!(moved["legs"][0], json!([200.0, -100.0]));
+    assert_eq!(moved["legs"].as_array().unwrap().len(), 4);
+    let r = call(&client, "remove_leg", json!({"module": station_id, "leg": 3})).await;
+    assert_eq!(structured(&r)["legs"].as_array().unwrap().len(), 3);
+    let r = call(&client, "remove_leg", json!({"module": station_id, "leg": 9})).await;
+    assert!(error(&r).contains("has no leg 9"));
+    let r = call(
+        &client,
+        "add_leg",
+        json!({"module": station_id, "x": 2000, "y": 0}),
+    )
+    .await;
+    assert_eq!(structured(&r)["legs"].as_array().unwrap().len(), 4);
+    let bench = structured(&call(&client, "get_benchwork", json!({})).await).clone();
+    assert!(
+        bench["warnings"]
+            .to_string()
+            .contains("a leg of Station is outside the module"),
+        "{}",
+        bench["warnings"]
+    );
+    let r = call(
+        &client,
+        "update_module",
+        json!({"module": station_id, "auto_legs": true}),
+    )
+    .await;
+    assert_eq!(structured(&r)["legs_by_hand"], json!(false));
+
+    // Without the Line module and without filling in, its track is flagged.
+    call(&client, "delete_module", json!({"module": line_id})).await;
+    call(&client, "set_benchwork", json!({"fill_rest": false})).await;
+    let bench = structured(&call(&client, "get_benchwork", json!({})).await).clone();
+    assert!(
+        bench["warnings"].to_string().contains("off the benchwork"),
+        "{}",
+        bench["warnings"]
+    );
+    // Filled in again, and the generated modules taken over as drawn ones.
+    call(&client, "set_benchwork", json!({"fill_rest": true})).await;
+    let bench = structured(&call(&client, "get_benchwork", json!({})).await).clone();
+    let generated = bench["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m.get("id").is_none())
+        .count();
+    assert!(generated >= 1, "{}", bench["modules"]);
+    let r = call(&client, "modules_from_generated", json!({})).await;
+    assert_eq!(structured(&r)["modules"].as_array().unwrap().len(), generated);
+    let bench = structured(&call(&client, "get_benchwork", json!({})).await).clone();
+    assert!(
+        bench["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("id").is_some())
+    );
+
+    let r = call(&client, "update_module", json!({"module": 999, "name": "x"})).await;
+    assert!(error(&r).contains("no module drawn by hand with id 999"));
     client.cancel().await.ok();
 }
 

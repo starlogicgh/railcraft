@@ -2,16 +2,18 @@
 //! layers, blocks, parts). Every change goes through a `Document`
 //! operation, the same ones the MCP tools use.
 
-use crate::canvas::ColorMode;
+use crate::canvas::{ColorMode, Tool};
 use crate::icons::{self, Icon};
 use crate::selection::Selection;
 use crate::{Pane, RailCraftApp, Renaming, theme};
 use eframe::egui::{self, Color32, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 use railcraft_catalog::Category;
-use railcraft_core::{BenchPartKind, BenchStyle, Color, TrackSupport, TrackbedMode};
+use railcraft_core::{
+    BenchLayer, BenchPartKind, BenchStyle, BenchworkSettings, Color, TrackSupport, TrackbedMode,
+};
 use railcraft_document::{
-    BenchworkChanges, BlockChanges, Document, LayerChanges, LayerKindView, LayerView, PieceView,
-    ShapeGeometry, ShapeStyle,
+    BenchworkChanges, BlockChanges, Document, LayerChanges, LayerKindView, LayerView, ModuleChanges,
+    ModuleStyle, PieceView, ShapeGeometry, ShapeStyle,
 };
 
 /// A change chosen inside a row, applied after the row is drawn.
@@ -308,6 +310,27 @@ impl RailCraftApp {
     // --- Properties ------------------------------------------------------------------
 
     fn properties(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
+        if self.sel.is_empty()
+            && self.sel.end.is_none()
+            && let Some(id) = self.layer_sel
+            && doc.layout_view().layers.iter().any(|l| l.id == id)
+        {
+            return self.layer_properties(ui, doc, id);
+        }
+        if let Some(p) = self.sel.part {
+            self.part_properties(ui, doc, p);
+            if self.sel.module.is_some() {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+            }
+        }
+        if let Some(id) = self.sel.module {
+            return self.module_properties(ui, doc, id);
+        }
+        if self.sel.part.is_some() {
+            return;
+        }
         if let Some(id) = self.sel.single_shape() {
             return self.shape_properties(ui, doc, id);
         }
@@ -504,6 +527,365 @@ impl RailCraftApp {
             });
     }
 
+    /// The current layer: name, colour, shown and locked, what it holds,
+    /// and for a benchwork layer the settings that shape its boards.
+    fn layer_properties(&mut self, ui: &mut egui::Ui, doc: &mut Document, id: u64) {
+        let Some(l) = doc.layout_view().layers.into_iter().find(|l| l.id == id) else {
+            return;
+        };
+        let active = match l.kind {
+            LayerKindView::Track => self.active_track.unwrap_or(doc.layout().default_track_layer().0) == id,
+            _ => {
+                self.active_drawing.or_else(|| {
+                    doc.layout_view()
+                        .layers
+                        .iter()
+                        .find(|o| o.kind != LayerKindView::Track && o.generated.is_none())
+                        .map(|o| o.id)
+                }) == Some(id)
+            }
+        };
+        let mut changes = LayerChanges::default();
+        egui::Grid::new("layer_props")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(weak("Layer"));
+                if let Some(name) = text_field(ui, &format!("layer_name_{id}"), &l.name, "name", 160.0)
+                    && !name.is_empty()
+                {
+                    changes.name = Some(name);
+                }
+                ui.end_row();
+                ui.label(weak("Holds"));
+                ui.label(match (l.generated, l.kind) {
+                    (Some(_), _) => format!("{} generated boards", l.items),
+                    (None, LayerKindView::Track) => format!("{} track pieces", l.items),
+                    (None, LayerKindView::Below) => format!("{} drawings, below the track", l.items),
+                    (None, LayerKindView::Above) => format!("{} drawings, above the track", l.items),
+                });
+                ui.end_row();
+                ui.label(weak("Colour"));
+                let mut c = rgb(&l.color);
+                if color_swatch(ui, &mut c) {
+                    changes.color = Some(hex(c));
+                }
+                ui.end_row();
+                ui.label("");
+                ui.horizontal(|ui| {
+                    let mut visible = l.visible;
+                    if ui.checkbox(&mut visible, "shown").changed() {
+                        changes.visible = Some(visible);
+                    }
+                    let mut locked = l.locked;
+                    if ui.checkbox(&mut locked, "locked").changed() {
+                        changes.locked = Some(locked);
+                    }
+                });
+                ui.end_row();
+                ui.label(weak("New items"));
+                ui.label(match (l.generated, active, l.kind) {
+                    (Some(_), _, _) => "none: made from the track".to_owned(),
+                    (None, true, LayerKindView::Track) => "new track goes here".to_owned(),
+                    (None, true, _) => "new drawings go here".to_owned(),
+                    (None, false, _) => "go to another layer".to_owned(),
+                });
+                ui.end_row();
+            });
+        if changes != LayerChanges::default() {
+            let r = doc.update_layer(id, &changes);
+            self.report(r);
+        }
+
+        let Some(bench_layer) = l.generated else {
+            return;
+        };
+        ui.add_space(8.0);
+        ui.label(RichText::new("Settings for these boards").strong());
+        ui.add_space(2.0);
+        let mut s = doc.layout().benchwork;
+        let before = s;
+        let half_bed = doc.systems()[self.current_system].gauge * 2.4 / 2.0;
+        egui::Grid::new("layer_bench_rows")
+            .num_columns(2)
+            .spacing([10.0, 5.0])
+            .show(ui, |ui| bench_rows(ui, bench_layer, &mut s, half_bed));
+        ui.add_space(4.0);
+        ui.label(weak(
+            "They apply to the whole layout; everything else is in the Benchwork panel.",
+        ));
+        if s != before {
+            let r = doc.set_benchwork(bench_changes(&s));
+            self.report(r);
+        }
+    }
+
+    /// A board of the benchwork: what it is, its cut size and where it sits.
+    fn part_properties(&mut self, ui: &mut egui::Ui, doc: &mut Document, r: crate::selection::PartRef) {
+        let bench = doc.benchwork();
+        let Some(p) = bench.parts.get(r.index) else {
+            return;
+        };
+        let module = bench.modules.get(p.module);
+        let generated = module.is_some_and(|m| m.drawn.is_none());
+        let s = doc.layout().benchwork;
+        egui::Grid::new("part_props")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(weak("Board"));
+                ui.label(RichText::new(p.kind.name()).strong());
+                ui.end_row();
+                ui.label(weak("Module"));
+                ui.label(match module {
+                    Some(m) if generated => format!("{} (generated)", m.name),
+                    Some(m) => m.name.clone(),
+                    None => "?".into(),
+                });
+                ui.end_row();
+                ui.label(weak("Cut size"));
+                ui.label(if p.kind.is_sheet() {
+                    format!(
+                        "{:.0} × {:.0} mm, {:.0} mm plywood",
+                        p.length, p.width, p.thickness
+                    )
+                } else if p.kind == railcraft_core::BenchPartKind::Trackbed {
+                    format!(
+                        "{:.0} mm long, {:.0} mm wide, {:.1} mm cork",
+                        p.length, p.width, p.thickness
+                    )
+                } else if p.kind == railcraft_core::BenchPartKind::Leg {
+                    format!("{:.0} mm, {:.0} × {:.0} timber", p.length, s.leg_size, s.leg_size)
+                } else {
+                    format!("{:.0} mm, {:.0} × {:.0} timber", p.length, p.thickness, p.width)
+                });
+                ui.end_row();
+                ui.label(weak("From the floor"));
+                let top = if p.outline_top.is_empty() {
+                    format!("{:.0}", p.z_top)
+                } else {
+                    let (lo, hi) = p
+                        .outline_top
+                        .iter()
+                        .fold((f64::MAX, f64::MIN), |(a, b), &z| (a.min(z), b.max(z)));
+                    format!("{lo:.0}–{hi:.0} (follows the track)")
+                };
+                ui.label(format!("{:.0} to {top} mm", p.z_bottom));
+                ui.end_row();
+                ui.label(weak("Layer"));
+                ui.label(p.kind.layer().name());
+                ui.end_row();
+                if !p.pieces.is_empty() {
+                    ui.label(weak("Carries"));
+                    ui.label(format!("{} track piece(s)", p.pieces.len()));
+                    ui.end_row();
+                }
+            });
+        if generated {
+            ui.add_space(6.0);
+            ui.label(weak(
+                "This module is generated from the track. To change it, draw your own modules (M), \
+                 or take over the generated ones and adjust them.",
+            ));
+            if ui.button("Take over the generated modules").clicked() {
+                let r = doc.modules_from_generated();
+                if let Some(list) = self.report(r) {
+                    self.message = Some(format!("{} module(s) are now drawn by hand.", list.len()));
+                    self.sel.part = None;
+                }
+            }
+        }
+    }
+
+    /// A benchwork module drawn by hand: name, place and size, its own
+    /// height and style, and its legs.
+    fn module_properties(&mut self, ui: &mut egui::Ui, doc: &mut Document, id: u64) {
+        let Ok(m) = doc.module_view(id) else {
+            return;
+        };
+        let layout_style = doc.layout().benchwork.style;
+        let layout_height = doc.layout().benchwork.top_height;
+        let mut changes = ModuleChanges::default();
+        let mut leg_action: Option<LegEdit> = None;
+        let mut delete = false;
+        egui::Grid::new("module_props")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(weak("Module"));
+                if let Some(name) = text_field(ui, &format!("module_name_{id}"), &m.name, "name", 160.0) {
+                    changes.name = Some(name);
+                }
+                ui.end_row();
+
+                let mm = |ui: &mut egui::Ui, v: &mut f64| {
+                    ui.add(egui::DragValue::new(v).suffix(" mm").speed(5.0)).changed()
+                };
+                ui.label(weak("Corner"));
+                ui.horizontal(|ui| {
+                    let (mut x, mut y) = (m.x1, m.y1);
+                    let moved = mm(ui, &mut x) | mm(ui, &mut y);
+                    if moved {
+                        // Moving the corner moves the whole module.
+                        changes.x1 = Some(x);
+                        changes.y1 = Some(y);
+                        changes.x2 = Some(m.x2 + x - m.x1);
+                        changes.y2 = Some(m.y2 + y - m.y1);
+                    }
+                })
+                .response
+                .on_hover_text("Its lower left corner; the module moves with it");
+                ui.end_row();
+                ui.label(weak("Size"));
+                ui.horizontal(|ui| {
+                    let (mut w, mut h) = (m.x2 - m.x1, m.y2 - m.y1);
+                    let w_changed = mm(ui, &mut w);
+                    ui.label("×");
+                    let h_changed = mm(ui, &mut h);
+                    if w_changed {
+                        changes.x2 = Some(m.x1 + w.max(100.0));
+                    }
+                    if h_changed {
+                        changes.y2 = Some(m.y1 + h.max(100.0));
+                    }
+                });
+                ui.end_row();
+
+                ui.label(weak("Height"))
+                    .on_hover_text("Floor to the surface under track at height 0");
+                ui.horizontal(|ui| {
+                    let mut own = m.own_height;
+                    if ui.checkbox(&mut own, "own").changed() {
+                        changes.top_height = Some(if own { m.top_height } else { 0.0 });
+                    }
+                    if m.own_height {
+                        let mut h = m.top_height;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut h)
+                                    .suffix(" mm")
+                                    .speed(1.0)
+                                    .range(100.0..=3000.0),
+                            )
+                            .changed()
+                        {
+                            changes.top_height = Some(h);
+                        }
+                    } else {
+                        ui.label(weak(format!("{layout_height:.0} mm, the layout's")));
+                    }
+                });
+                ui.end_row();
+
+                ui.label(weak("Style"));
+                let style_name = |s: BenchStyle| match s {
+                    BenchStyle::Table => "Table",
+                    BenchStyle::OpenGrid => "Open grid",
+                };
+                let current = if m.own_style {
+                    style_name(m.style).to_owned()
+                } else {
+                    format!("{} (the layout's)", style_name(layout_style))
+                };
+                egui::ComboBox::from_id_salt("module_style")
+                    .selected_text(current)
+                    .width(160.0)
+                    .show_ui(ui, |ui| {
+                        for (choice, label) in [
+                            (
+                                ModuleStyle::Layout,
+                                format!("The layout's ({})", style_name(layout_style)),
+                            ),
+                            (ModuleStyle::Table, "Table: plywood top".to_owned()),
+                            (ModuleStyle::OpenGrid, "Open grid: roadbed on risers".to_owned()),
+                        ] {
+                            let selected = match choice {
+                                ModuleStyle::Layout => !m.own_style,
+                                ModuleStyle::Table => m.own_style && m.style == BenchStyle::Table,
+                                ModuleStyle::OpenGrid => m.own_style && m.style == BenchStyle::OpenGrid,
+                            };
+                            if ui.selectable_label(selected, label).clicked() {
+                                changes.style = Some(choice);
+                            }
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(weak("Legs"));
+                ui.horizontal(|ui| {
+                    ui.label(if m.legs_by_hand {
+                        format!("{} placed by hand", m.legs.len())
+                    } else {
+                        format!("{} spread automatically", m.legs.len())
+                    });
+                    if m.legs_by_hand && ui.small_button("Spread again").clicked() {
+                        changes.auto_legs = Some(true);
+                    }
+                });
+                ui.end_row();
+                ui.label("");
+                if ui
+                    .small_button("Add a leg")
+                    .on_hover_text("In the middle of the module; drag it where you want it")
+                    .clicked()
+                {
+                    let (x, y) = ((m.x1 + m.x2) / 2.0, (m.y1 + m.y2) / 2.0);
+                    leg_action = Some(LegEdit::Add(x, y));
+                }
+                ui.end_row();
+
+                if let Some(leg) = self.sel.leg
+                    && let Some(at) = m.legs.get(leg)
+                {
+                    ui.label(weak(format!("Leg {}", leg + 1)));
+                    ui.horizontal(|ui| {
+                        let (mut x, mut y) = (at[0], at[1]);
+                        if mm(ui, &mut x) | mm(ui, &mut y) {
+                            leg_action = Some(LegEdit::Move(leg, x, y));
+                        }
+                        if ui.small_button("Remove").clicked() {
+                            leg_action = Some(LegEdit::Remove(leg));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+        ui.add_space(6.0);
+        ui.label(weak(
+            "On the plan: drag the module to move it, an edge to resize it, a leg to move it. \
+             Delete removes the selected leg, or the module.",
+        ));
+        ui.add_space(6.0);
+        if ui.button("Delete module").clicked() {
+            delete = true;
+        }
+
+        if changes != ModuleChanges::default() {
+            let r = doc.update_module(id, &changes);
+            self.report(r);
+        }
+        if let Some(action) = leg_action {
+            let removed = self
+                .sel
+                .leg
+                .is_some_and(|l| m.legs.len() > 1 && l == m.legs.len() - 1);
+            let r = match action {
+                LegEdit::Add(x, y) => doc.add_leg(id, x, y),
+                LegEdit::Move(leg, x, y) => doc.move_leg(id, leg, x, y),
+                LegEdit::Remove(leg) => doc.remove_leg(id, leg),
+            };
+            if self.report(r).is_some() && removed {
+                self.sel.leg = None;
+            }
+        }
+        if delete {
+            let r = doc.delete_module(id);
+            if self.report(r).is_some() {
+                self.sel.clear();
+            }
+        }
+    }
+
     fn shape_properties(&mut self, ui: &mut egui::Ui, doc: &mut Document, id: u64) {
         let Some(shape) = doc.layout_view().shapes.into_iter().find(|s| s.id == id) else {
             return;
@@ -643,6 +1025,8 @@ impl RailCraftApp {
         } else {
             self.make_active(id, kind);
         }
+        self.sel.clear();
+        self.dock.show(Pane::Properties);
     }
 
     fn layers(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
@@ -744,12 +1128,19 @@ impl RailCraftApp {
                         ui.label(weak(group).size(10.0));
                     });
             }
+            // New items go to the active layers (bright name); the current
+            // layer, clicked here or holding what was clicked on the plan,
+            // is highlighted and is what the buttons and Properties act on.
             let active = if l.kind == LayerKindView::Track {
                 self.active_track.unwrap_or(default_track) == id
             } else {
                 self.active_drawing.or(default_drawing) == Some(id)
             };
-            let row = list_row(ui, ("layer", id), active, |ui| {
+            let current = self
+                .layer_sel
+                .unwrap_or(self.active_track.unwrap_or(default_track))
+                == id;
+            let row = list_row(ui, ("layer", id), current, |ui| {
                 let eye = if l.visible { Icon::Eye } else { Icon::EyeOff };
                 let eye_color = if l.visible {
                     theme::text()
@@ -832,7 +1223,8 @@ impl RailCraftApp {
                         if name.double_clicked() {
                             self.renaming = Some(Renaming::Layer(id, l.name.clone()));
                         } else if name.clicked() {
-                            self.pick_layer(id, l.kind, generated);
+                            let kind = l.kind;
+                            action = Some(Box::new(move |app, _| app.pick_layer(id, kind, generated)));
                         }
                     }
                 }
@@ -1128,90 +1520,21 @@ impl RailCraftApp {
                         mm(ui, &mut s.max_module_width, 200.0, s.max_module_length);
                     });
                     ui.end_row();
-                    ui.label(weak("Edge margin"))
-                        .on_hover_text("Frame edge beyond the track bed");
-                    mm(ui, &mut s.margin, 0.0, 500.0);
-                    ui.end_row();
-                    ui.label(weak("Timber"));
-                    ui.horizontal(|ui| {
-                        mm(ui, &mut s.timber_thickness, 5.0, 100.0);
-                        ui.label("×");
-                        mm(ui, &mut s.timber_depth, 10.0, 300.0);
-                    });
-                    ui.end_row();
-                    ui.label(weak("Joists every"));
-                    mm(ui, &mut s.joist_spacing, 100.0, 1000.0);
-                    ui.end_row();
-                    ui.label(weak("Legs"));
-                    ui.horizontal(|ui| {
-                        mm(ui, &mut s.leg_size, 10.0, 150.0);
-                        ui.label(weak("every"));
-                        mm(ui, &mut s.leg_spacing, 200.0, 3000.0);
-                    });
-                    ui.end_row();
-                    ui.label(weak("Plywood"));
-                    mm(ui, &mut s.sheet_thickness, 3.0, 40.0);
-                    ui.end_row();
-                    ui.label(weak("Roadbed width")).on_hover_text(
-                        "Width of the plywood roadbed under a single track. Auto: the track bed plus a margin each side",
-                    );
-                    let auto = 2.0 * (half_bed + s.roadbed_margin);
-                    width_setting(ui, &mut s.roadbed_width, auto);
-                    ui.end_row();
-                    if s.style == BenchStyle::OpenGrid {
-                        ui.label(weak("Frame to roadbed")).on_hover_text(
-                            "From the top of the frame to the top of the roadbed under track at height 0. \
-                             Higher track gets longer risers.",
+                    ui.label(weak("Modules"));
+                    ui.checkbox(&mut s.fill_rest, "fill in the rest automatically")
+                        .on_hover_text(
+                            "Generate modules for track outside the ones you draw (M). \
+                             Off: that track is flagged instead.",
                         );
-                        ui.horizontal(|ui| {
-                            mm(ui, &mut s.grid_drop, 0.0, 500.0);
-                            ui.label(weak(format!(
-                                "risers {:.0} mm",
-                                s.grid_drop - s.sheet_thickness
-                            )));
-                        });
-                    } else {
-                        ui.label(weak("Risers every"))
-                            .on_hover_text("Under raised track on the table");
-                        mm(ui, &mut s.riser_spacing, 50.0, 1000.0);
-                    }
                     ui.end_row();
-                    ui.label(weak("Shortest riser"));
-                    mm(ui, &mut s.min_riser, 0.0, 200.0);
-                    ui.end_row();
-                    ui.label(weak("Trackbed")).on_hover_text(
-                        "Cork underlay under the track. Auto: not under track with its own ballast bed (Märklin C)",
-                    );
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("trackbed")
-                            .width(64.0)
-                            .selected_text(match s.trackbed {
-                                TrackbedMode::Auto => "Auto",
-                                TrackbedMode::On => "On",
-                                TrackbedMode::Off => "Off",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut s.trackbed, TrackbedMode::Auto, "Auto");
-                                ui.selectable_value(&mut s.trackbed, TrackbedMode::On, "On");
-                                ui.selectable_value(&mut s.trackbed, TrackbedMode::Off, "Off");
-                            });
-                        if s.trackbed != TrackbedMode::Off {
-                            ui.add(
-                                egui::DragValue::new(&mut s.trackbed_thickness)
-                                    .suffix(" mm")
-                                    .speed(0.1)
-                                    .range(0.5..=20.0),
-                            );
-                        }
-                    });
-                    ui.end_row();
-                    if s.trackbed != TrackbedMode::Off {
-                        ui.label(weak("Trackbed width")).on_hover_text(
-                            "Width of the cork underlay under a single track. Auto: the track bed plus a margin each side",
-                        );
-                        let auto = 2.0 * (half_bed + s.trackbed_margin);
-                        width_setting(ui, &mut s.trackbed_width, auto);
-                        ui.end_row();
+                    for layer in [
+                        BenchLayer::Frame,
+                        BenchLayer::Top,
+                        BenchLayer::Roadbed,
+                        BenchLayer::Risers,
+                        BenchLayer::Trackbed,
+                    ] {
+                        bench_rows(ui, layer, &mut s, half_bed);
                     }
                     ui.label(weak("Show"));
                     ui.checkbox(&mut self.canvas.show_benchwork, "on the canvas");
@@ -1219,29 +1542,7 @@ impl RailCraftApp {
                 });
         }
         if s != before {
-            let result = doc.set_benchwork(BenchworkChanges {
-                enabled: Some(s.enabled),
-                style: Some(s.style),
-                top_height: Some(s.top_height),
-                margin: Some(s.margin),
-                max_module_length: Some(s.max_module_length),
-                max_module_width: Some(s.max_module_width),
-                timber_thickness: Some(s.timber_thickness),
-                timber_depth: Some(s.timber_depth),
-                joist_spacing: Some(s.joist_spacing),
-                leg_size: Some(s.leg_size),
-                leg_spacing: Some(s.leg_spacing),
-                sheet_thickness: Some(s.sheet_thickness),
-                roadbed_margin: Some(s.roadbed_margin),
-                grid_drop: Some(s.grid_drop),
-                riser_spacing: Some(s.riser_spacing),
-                min_riser: Some(s.min_riser),
-                trackbed: Some(s.trackbed),
-                trackbed_thickness: Some(s.trackbed_thickness),
-                trackbed_margin: Some(s.trackbed_margin),
-                roadbed_width: Some(s.roadbed_width.unwrap_or(0.0)),
-                trackbed_width: Some(s.trackbed_width.unwrap_or(0.0)),
-            });
+            let result = doc.set_benchwork(bench_changes(&s));
             if s.enabled && !before.enabled {
                 self.canvas.show_benchwork = true;
             }
@@ -1250,6 +1551,48 @@ impl RailCraftApp {
         }
         if !s.enabled {
             return;
+        }
+
+        // The modules: drawn ones to select and edit, generated ones as made.
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Modules").strong());
+            if ui
+                .small_button("Draw one (M)")
+                .on_hover_text("Drag a rectangle on the plan: you decide where the joints are")
+                .clicked()
+            {
+                self.canvas.set_tool(Tool::Module);
+            }
+        });
+        for m in &view.modules {
+            let size = format!("{:.0} × {:.0}", m.x2 - m.x1, m.y2 - m.y1);
+            match m.id {
+                Some(id) => {
+                    let mut text = format!("{}  ·  {size}", m.name);
+                    if m.own_height {
+                        text += &format!("  ·  {:.0} high", m.top_height);
+                    }
+                    if m.own_style {
+                        text += if m.style == BenchStyle::OpenGrid {
+                            "  ·  open grid"
+                        } else {
+                            "  ·  table"
+                        };
+                    }
+                    if ui
+                        .selectable_label(self.sel.module == Some(id), text)
+                        .on_hover_text("Drawn by hand: click to select and edit it")
+                        .clicked()
+                    {
+                        self.sel = crate::selection::Selection::module(id, None);
+                        self.canvas.show_benchwork = true;
+                    }
+                }
+                None => {
+                    ui.label(weak(format!("{}  ·  {size}  ·  generated", m.name)));
+                }
+            }
         }
 
         ui.add_space(8.0);
@@ -1397,6 +1740,175 @@ fn select_block(pieces: Vec<u64>) -> Deferred {
             app.canvas.color_mode = ColorMode::Block;
         }
     })
+}
+
+/// A change to a module's legs from its Properties.
+enum LegEdit {
+    Add(f64, f64),
+    Move(usize, f64, f64),
+    Remove(usize),
+}
+
+/// A text field that commits when it loses focus (Enter or clicking
+/// away): returns the new text then, if it changed. While it is being
+/// edited the draft is kept, so changes from elsewhere don't overwrite it.
+fn text_field(ui: &mut egui::Ui, key: &str, current: &str, hint: &str, width: f32) -> Option<String> {
+    let id = ui.make_persistent_id(("text_field", key));
+    let mut draft: String = ui
+        .data(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| current.to_owned());
+    let r = ui.add(
+        egui::TextEdit::singleline(&mut draft)
+            .id(id.with("field"))
+            .hint_text(hint)
+            .desired_width(width),
+    );
+    if r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, draft.clone()));
+    }
+    if r.lost_focus() {
+        ui.data_mut(|d| d.remove::<String>(id));
+        if draft.trim() != current {
+            return Some(draft.trim().to_owned());
+        }
+    }
+    None
+}
+
+/// All benchwork settings as changes, to send them back after editing.
+fn bench_changes(s: &BenchworkSettings) -> BenchworkChanges {
+    BenchworkChanges {
+        enabled: Some(s.enabled),
+        style: Some(s.style),
+        top_height: Some(s.top_height),
+        margin: Some(s.margin),
+        max_module_length: Some(s.max_module_length),
+        max_module_width: Some(s.max_module_width),
+        timber_thickness: Some(s.timber_thickness),
+        timber_depth: Some(s.timber_depth),
+        joist_spacing: Some(s.joist_spacing),
+        leg_size: Some(s.leg_size),
+        leg_spacing: Some(s.leg_spacing),
+        sheet_thickness: Some(s.sheet_thickness),
+        roadbed_margin: Some(s.roadbed_margin),
+        grid_drop: Some(s.grid_drop),
+        riser_spacing: Some(s.riser_spacing),
+        min_riser: Some(s.min_riser),
+        trackbed: Some(s.trackbed),
+        trackbed_thickness: Some(s.trackbed_thickness),
+        trackbed_margin: Some(s.trackbed_margin),
+        roadbed_width: Some(s.roadbed_width.unwrap_or(0.0)),
+        trackbed_width: Some(s.trackbed_width.unwrap_or(0.0)),
+        fill_rest: Some(s.fill_rest),
+    }
+}
+
+/// The settings that shape one benchwork layer, as rows of a two-column
+/// grid: the Benchwork panel shows them all, a layer's Properties its own.
+fn bench_rows(ui: &mut egui::Ui, layer: BenchLayer, s: &mut BenchworkSettings, half_bed: f64) {
+    let mm = |ui: &mut egui::Ui, v: &mut f64, lo: f64, hi: f64| {
+        ui.add(egui::DragValue::new(v).suffix(" mm").speed(1.0).range(lo..=hi));
+    };
+    match layer {
+        BenchLayer::Frame => {
+            ui.label(weak("Edge margin"))
+                .on_hover_text("Frame edge beyond the track bed");
+            mm(ui, &mut s.margin, 0.0, 500.0);
+            ui.end_row();
+            ui.label(weak("Timber"));
+            ui.horizontal(|ui| {
+                mm(ui, &mut s.timber_thickness, 5.0, 100.0);
+                ui.label("×");
+                mm(ui, &mut s.timber_depth, 10.0, 300.0);
+            });
+            ui.end_row();
+            ui.label(weak("Joists every"));
+            mm(ui, &mut s.joist_spacing, 100.0, 1000.0);
+            ui.end_row();
+            ui.label(weak("Legs"));
+            ui.horizontal(|ui| {
+                mm(ui, &mut s.leg_size, 10.0, 150.0);
+                ui.label(weak("every"));
+                mm(ui, &mut s.leg_spacing, 200.0, 3000.0);
+            });
+            ui.end_row();
+        }
+        BenchLayer::Top => {
+            if s.style == BenchStyle::OpenGrid {
+                ui.label(weak("Table top"));
+                ui.label(weak("none: the layout is an open grid"));
+                ui.end_row();
+            }
+            ui.label(weak("Plywood"))
+                .on_hover_text("For the top and the roadbed");
+            mm(ui, &mut s.sheet_thickness, 3.0, 40.0);
+            ui.end_row();
+        }
+        BenchLayer::Roadbed => {
+            ui.label(weak("Roadbed width")).on_hover_text(
+                "Width of the plywood roadbed under a single track. Auto: the track bed plus a margin each side",
+            );
+            let auto = 2.0 * (half_bed + s.roadbed_margin);
+            width_setting(ui, &mut s.roadbed_width, auto);
+            ui.end_row();
+        }
+        BenchLayer::Risers => {
+            if s.style == BenchStyle::OpenGrid {
+                ui.label(weak("Frame to roadbed")).on_hover_text(
+                    "From the top of the frame to the top of the roadbed under track at height 0. \
+                     Higher track gets longer risers.",
+                );
+                ui.horizontal(|ui| {
+                    mm(ui, &mut s.grid_drop, 0.0, 500.0);
+                    ui.label(weak(format!("risers {:.0} mm", s.grid_drop - s.sheet_thickness)));
+                });
+            } else {
+                ui.label(weak("Risers every"))
+                    .on_hover_text("Under raised track on the table");
+                mm(ui, &mut s.riser_spacing, 50.0, 1000.0);
+            }
+            ui.end_row();
+            ui.label(weak("Shortest riser"));
+            mm(ui, &mut s.min_riser, 0.0, 200.0);
+            ui.end_row();
+        }
+        BenchLayer::Trackbed => {
+            ui.label(weak("Trackbed")).on_hover_text(
+                "Cork underlay under the track. Auto: not under track with its own ballast bed (Märklin C)",
+            );
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("trackbed")
+                    .width(64.0)
+                    .selected_text(match s.trackbed {
+                        TrackbedMode::Auto => "Auto",
+                        TrackbedMode::On => "On",
+                        TrackbedMode::Off => "Off",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut s.trackbed, TrackbedMode::Auto, "Auto");
+                        ui.selectable_value(&mut s.trackbed, TrackbedMode::On, "On");
+                        ui.selectable_value(&mut s.trackbed, TrackbedMode::Off, "Off");
+                    });
+                if s.trackbed != TrackbedMode::Off {
+                    ui.add(
+                        egui::DragValue::new(&mut s.trackbed_thickness)
+                            .suffix(" mm")
+                            .speed(0.1)
+                            .range(0.5..=20.0),
+                    );
+                }
+            });
+            ui.end_row();
+            if s.trackbed != TrackbedMode::Off {
+                ui.label(weak("Trackbed width")).on_hover_text(
+                    "Width of the cork underlay under a single track. Auto: the track bed plus a margin each side",
+                );
+                let auto = 2.0 * (half_bed + s.trackbed_margin);
+                width_setting(ui, &mut s.trackbed_width, auto);
+                ui.end_row();
+            }
+        }
+    }
 }
 
 fn padded(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {

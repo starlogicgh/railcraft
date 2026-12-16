@@ -9,8 +9,8 @@
 use railcraft_document::{
     BenchworkChanges, BenchworkView, BlockChanges, BlockView, ConnectResult, ConnectionPlan, DeleteResult,
     Document, EndRef, HeightRulesView, LayerChanges, LayerKindView, LayerView, LayoutView, ModelExport,
-    ModelFormat, ModelGroup, OpError, PartLine, PieceInfo, PieceView, Placement, ShapeGeometry, ShapeStyle,
-    ShapeView, SharedDocument, SystemInfo, TrackSupport,
+    ModelFormat, ModelGroup, ModuleChanges, ModuleView, OpError, PartLine, PieceInfo, PieceView, Placement,
+    ShapeGeometry, ShapeStyle, ShapeView, SharedDocument, SystemInfo, TrackSupport,
 };
 use rmcp::{
     Json, ServerHandler, ServiceExt,
@@ -62,6 +62,11 @@ roadbed without support, turnouts across module joints). Pieces set to support n
 set_track_support get no roadbed, trackbed or risers (bridges, viaducts). It is drawn on its own generated \
 layers (frame, table top, risers, roadbed, trackbed = cork underlay): hide, lock or move them \
 with update_layer and move_layer, but they can't be drawn on or deleted. \
+Modules can also be drawn by hand (create_module: a rectangle; you decide where the joints \
+are), each with its own name, height, style (table or open grid) and legs (add_leg, \
+move_leg, remove_leg). Track outside the drawn modules is filled in with generated modules, \
+or flagged when set_benchwork fill_rest is false. modules_from_generated turns the generated \
+modules into drawn ones to start from. \
 The human user sees every change live in the RailCraft window.";
 
 /// Called after every change, e.g. to make the GUI redraw.
@@ -265,6 +270,64 @@ pub struct ExportModelParams {
     pub groups: Vec<ModelGroup>,
     /// Leave out what is on hidden layers (default true).
     pub visible_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateModuleParams {
+    /// Its name (unique); default "Module n".
+    pub name: Option<String>,
+    /// Two opposite corners, mm.
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateModuleParams {
+    /// Module id from get_benchwork (drawn modules only).
+    pub module: u64,
+    #[serde(flatten)]
+    pub changes: ModuleChanges,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ModuleParams {
+    /// Module id from get_benchwork (drawn modules only).
+    pub module: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddLegParams {
+    /// Module id from get_benchwork (drawn modules only).
+    pub module: u64,
+    /// Where the leg stands, layout mm.
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MoveLegParams {
+    /// Module id from get_benchwork (drawn modules only).
+    pub module: u64,
+    /// The leg's index in the module's legs (get_benchwork).
+    pub leg: usize,
+    /// Where it goes, layout mm.
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RemoveLegParams {
+    /// Module id from get_benchwork (drawn modules only).
+    pub module: u64,
+    /// The leg's index in the module's legs (get_benchwork).
+    pub leg: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ModuleList {
+    pub modules: Vec<ModuleView>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -506,6 +569,59 @@ impl RailCraftServer {
     )]
     async fn set_benchwork(&self, Parameters(p): Parameters<BenchworkChanges>) -> ToolResult<BenchworkView> {
         self.edit(|d| d.set_benchwork(p))
+    }
+
+    #[tool(
+        description = "Draw a benchwork module by hand: a rectangle between two corners (mm). It is built with a frame, legs, top or roadbed and risers like a generated one; you decide where the joints are. Switches the benchwork on."
+    )]
+    async fn create_module(&self, Parameters(p): Parameters<CreateModuleParams>) -> ToolResult<ModuleView> {
+        self.edit(|d| d.create_module(p.name.as_deref(), p.x1, p.y1, p.x2, p.y2))
+    }
+
+    #[tool(
+        description = "Change a drawn module: name, corners (mm), its own height (0: the layout's), style (table, open_grid or layout), or auto_legs true to spread its legs automatically again. Legs placed by hand keep their place on the floor when an edge moves."
+    )]
+    async fn update_module(&self, Parameters(p): Parameters<UpdateModuleParams>) -> ToolResult<ModuleView> {
+        self.edit(|d| d.update_module(p.module, &p.changes))
+    }
+
+    #[tool(
+        description = "Remove a drawn module. The track on it stays; it is filled in with generated modules or flagged again.",
+        annotations(destructive_hint = true)
+    )]
+    async fn delete_module(&self, Parameters(p): Parameters<ModuleParams>) -> Result<String, String> {
+        self.done(
+            |d| d.delete_module(p.module),
+            format!("Deleted module {}.", p.module),
+        )
+    }
+
+    #[tool(
+        description = "Turn the generated modules into drawn ones, to adjust them by hand (move joints, heights, styles, legs). Returns the new drawn modules."
+    )]
+    async fn modules_from_generated(&self) -> ToolResult<ModuleList> {
+        self.edit(|d| d.modules_from_generated().map(|modules| ModuleList { modules }))
+    }
+
+    #[tool(
+        description = "Add a leg to a drawn module at (x, y), layout mm. From then on its legs are placed by hand (update_module auto_legs puts them back)."
+    )]
+    async fn add_leg(&self, Parameters(p): Parameters<AddLegParams>) -> ToolResult<ModuleView> {
+        self.edit(|d| d.add_leg(p.module, p.x, p.y))
+    }
+
+    #[tool(
+        description = "Move a leg of a drawn module (its index in get_benchwork) to (x, y), layout mm, e.g. away from a radiator. Its legs are placed by hand from then on."
+    )]
+    async fn move_leg(&self, Parameters(p): Parameters<MoveLegParams>) -> ToolResult<ModuleView> {
+        self.edit(|d| d.move_leg(p.module, p.leg, p.x, p.y))
+    }
+
+    #[tool(
+        description = "Leave out a leg of a drawn module (its index in get_benchwork), e.g. where it rests on a wall batten. Its legs are placed by hand from then on."
+    )]
+    async fn remove_leg(&self, Parameters(p): Parameters<RemoveLegParams>) -> ToolResult<ModuleView> {
+        self.edit(|d| d.remove_leg(p.module, p.leg))
     }
 
     #[tool(

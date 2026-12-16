@@ -10,9 +10,10 @@ use std::path::Path;
 pub const DESIGN_EXTENSION: &str = "railcraft";
 /// 1: track pieces only. 2: layers, blocks, shapes and heights.
 /// 3: benchwork settings. 4: track support per piece (bridges) and
-/// roadbed/trackbed widths.
+/// roadbed/trackbed widths. (5 and 6 are on the controller branch.)
+/// 7: benchwork modules drawn by hand.
 /// Older versions load: missing parts get defaults (see `Layout::normalize`).
-pub const DESIGN_FORMAT_VERSION: u32 = 4;
+pub const DESIGN_FORMAT_VERSION: u32 = 7;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -79,6 +80,32 @@ mod tests {
         let file = DesignFile::new(layout);
         let loaded = DesignFile::from_json(&file.to_json().unwrap()).unwrap();
         assert_eq!(file, loaded);
+    }
+
+    #[test]
+    fn drawn_modules_round_trip_and_older_files_have_none() {
+        let mut layout = Layout::new("Test");
+        let id = layout.add_module(
+            "Station",
+            railcraft_core::glam::DVec2::new(0.0, 0.0),
+            railcraft_core::glam::DVec2::new(1200.0, 600.0),
+        );
+        let m = layout.module_mut(id).unwrap();
+        m.top_height = Some(900.0);
+        m.style = Some(railcraft_core::benchwork::BenchStyle::OpenGrid);
+        m.legs = Some(vec![railcraft_core::glam::DVec2::new(40.0, 40.0)]);
+        let file = DesignFile::new(layout);
+        let json = file.to_json().unwrap();
+        assert!(json.contains("\"format_version\": 7"), "{json}");
+        assert_eq!(DesignFile::from_json(&json).unwrap(), file);
+
+        let old = r#"{"format_version": 4, "layout": {"name": "v4", "pieces": [], "next_id": 1}}"#;
+        let loaded = DesignFile::from_json(old).unwrap();
+        assert!(loaded.layout.modules.is_empty());
+        assert!(
+            loaded.layout.benchwork.fill_rest,
+            "older files fill in everything, as before"
+        );
     }
 
     #[test]

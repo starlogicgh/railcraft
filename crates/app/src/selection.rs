@@ -1,7 +1,7 @@
 //! What the user has selected in the GUI. Agents work with explicit ids
 //! instead, so this lives only in the app.
 
-use railcraft_core::{PieceId, ShapeId, snap::free_connectors};
+use railcraft_core::{BenchPartKind, PieceId, ShapeId, glam::DVec2, snap::free_connectors};
 use railcraft_document::{Document, EndRef};
 use std::collections::BTreeSet;
 
@@ -13,11 +13,38 @@ pub struct Selection {
     pub end: Option<EndRef>,
     /// A second open end, picked with Shift: the two ends to connect.
     pub other_end: Option<EndRef>,
+    /// A benchwork module drawn by hand, and one of its legs.
+    pub module: Option<u64>,
+    pub leg: Option<usize>,
+    /// A board of the benchwork (beam, joist, leg, top, riser, roadbed).
+    pub part: Option<PartRef>,
+}
+
+/// A board of the generated benchwork. The boards are worked out again on
+/// every change, so it is found again by what it is and where it lies.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PartRef {
+    pub index: usize,
+    pub kind: BenchPartKind,
+    pub at: DVec2,
+}
+
+/// The middle of a board's outline.
+pub fn centre(outline: &[DVec2]) -> DVec2 {
+    outline.iter().copied().sum::<DVec2>() / outline.len().max(1) as f64
 }
 
 impl Selection {
     pub fn is_empty(&self) -> bool {
-        self.pieces.is_empty() && self.shapes.is_empty()
+        self.pieces.is_empty() && self.shapes.is_empty() && self.module.is_none() && self.part.is_none()
+    }
+
+    pub fn module(id: u64, leg: Option<usize>) -> Self {
+        Self {
+            module: Some(id),
+            leg,
+            ..Default::default()
+        }
     }
 
     pub fn clear(&mut self) {
@@ -35,9 +62,8 @@ impl Selection {
     pub fn at_end(end: EndRef) -> Self {
         Self {
             pieces: [end.piece].into(),
-            shapes: BTreeSet::new(),
             end: Some(end),
-            other_end: None,
+            ..Default::default()
         }
     }
 
@@ -71,6 +97,27 @@ impl Selection {
         let layout = doc.layout();
         self.pieces.retain(|&id| layout.piece(PieceId(id)).is_some());
         self.shapes.retain(|&id| layout.shape(ShapeId(id)).is_some());
+        if self.module.is_some_and(|id| layout.module(id).is_none()) {
+            self.module = None;
+        }
+        if self.module.is_none() {
+            self.leg = None;
+        }
+        if let Some(p) = self.part {
+            let parts = &doc.benchwork().parts;
+            let same = |i: usize| {
+                parts
+                    .get(i)
+                    .is_some_and(|q| q.kind == p.kind && centre(&q.outline).distance(p.at) < 1.0)
+            };
+            self.part = if same(p.index) {
+                Some(p)
+            } else {
+                (0..parts.len())
+                    .find(|&i| same(i))
+                    .map(|index| PartRef { index, ..p })
+            };
+        }
         if let Some(end) = self.end
             && !is_open(doc, end)
         {

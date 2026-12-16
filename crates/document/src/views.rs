@@ -391,15 +391,60 @@ pub struct BenchworkChanges {
     pub trackbed_margin: Option<f64>,
     /// Underlay width under a single track, mm; 0 = automatic (track bed plus trackbed_margin).
     pub trackbed_width: Option<f64>,
+    /// Generate modules for track outside the modules drawn by hand (off:
+    /// that track is flagged instead).
+    pub fill_rest: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ModuleView {
+    /// The id of a module drawn by hand; none for a generated one (turn
+    /// those into drawn ones with modules_from_generated to edit them).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
     pub name: String,
     pub x1: f64,
     pub y1: f64,
     pub x2: f64,
     pub y2: f64,
+    /// Floor to the surface under track at height 0, mm.
+    pub top_height: f64,
+    pub style: BenchStyle,
+    /// Its own height and style rather than the layout's.
+    pub own_height: bool,
+    pub own_style: bool,
+    /// Where its legs stand, [x, y] in layout mm, in order (a leg's index
+    /// is its place here).
+    pub legs: Vec<[f64; 2]>,
+    /// Legs placed by hand rather than spread automatically.
+    pub legs_by_hand: bool,
+}
+
+/// Changes to a module drawn by hand; leave out what stays the same.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModuleChanges {
+    pub name: Option<String>,
+    /// Its corners, mm; give any of them to move an edge.
+    pub x1: Option<f64>,
+    pub y1: Option<f64>,
+    pub x2: Option<f64>,
+    pub y2: Option<f64>,
+    /// Its own height (floor to the surface under track at height 0), mm;
+    /// 0: the layout's.
+    pub top_height: Option<f64>,
+    /// table, open_grid, or layout (the layout's style).
+    pub style: Option<ModuleStyle>,
+    /// true: spread the legs automatically again.
+    pub auto_legs: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleStyle {
+    Table,
+    OpenGrid,
+    /// The layout's style.
+    Layout,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

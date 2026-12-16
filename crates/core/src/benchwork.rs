@@ -5,8 +5,11 @@
 //! with a bottom and top height), which is all that a 2D plan, a 3D view or
 //! a CAD export needs.
 //!
-//! - The layout is split into rectangular *modules* no larger than a set
-//!   size, with joints moved off turnouts where possible.
+//! - Modules drawn by hand ([`BenchModule`]) are built where they are, each
+//!   with its own name, height, style and legs if set.
+//! - Track outside them is split into rectangular *modules* no larger than
+//!   a set size, with joints moved off turnouts where possible (unless
+//!   `fill_rest` is off: then that track is flagged).
 //! - Each module gets a frame (side beams, end beams, joists) and legs.
 //! - A *table* gets a plywood top; track above it sits on cut-out roadbed
 //!   on risers standing on the table.
@@ -85,6 +88,36 @@ pub struct BenchworkSettings {
     /// Width of the underlay under a single track; `None`: track bed plus
     /// `trackbed_margin` each side.
     pub trackbed_width: Option<f64>,
+    /// Generate modules for track outside the modules drawn by hand.
+    pub fill_rest: bool,
+}
+
+/// A module drawn by hand: you decide where it is and where its joints
+/// are; the frame, legs, top, roadbed and risers are built on it. Sizes in
+/// mm, along the axes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchModule {
+    pub id: u64,
+    pub name: String,
+    pub min: DVec2,
+    pub max: DVec2,
+    /// Its own height (see `BenchworkSettings::top_height`); `None`: the
+    /// layout's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_height: Option<f64>,
+    /// Its own style; `None`: the layout's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<BenchStyle>,
+    /// Leg centres, from `min`; `None`: spread automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legs: Option<Vec<DVec2>>,
+}
+
+impl BenchModule {
+    /// Its corners in order, whichever way it was drawn.
+    pub fn rect(&self) -> (DVec2, DVec2) {
+        (self.min.min(self.max), self.min.max(self.max))
+    }
 }
 
 impl BenchworkSettings {
@@ -125,6 +158,7 @@ impl Default for BenchworkSettings {
             trackbed_thickness: 3.0,
             trackbed_margin: 5.0,
             trackbed_width: None,
+            fill_rest: true,
         }
     }
 }
@@ -266,6 +300,27 @@ pub struct Module {
     pub name: String,
     pub min: DVec2,
     pub max: DVec2,
+    /// The hand-drawn module it is (`BenchModule::id`); `None`: generated.
+    pub drawn: Option<u64>,
+    pub style: BenchStyle,
+    /// Floor to the surface under track at height 0, for this module.
+    pub top_height: f64,
+    /// Leg centres placed by hand; `None`: spread automatically.
+    pub legs: Option<Vec<DVec2>>,
+}
+
+impl Module {
+    fn contains(&self, p: DVec2) -> bool {
+        p.cmpge(self.min).all() && p.cmple(self.max).all()
+    }
+
+    /// Top of the frame.
+    fn frame_top(&self, s: &BenchworkSettings) -> f64 {
+        match self.style {
+            BenchStyle::Table => self.top_height - s.sheet_thickness,
+            BenchStyle::OpenGrid => self.top_height - s.grid_drop,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -542,99 +597,85 @@ pub fn generate(
 ) -> Benchwork {
     let lines = sample_lines(layout, report, info, s.trackbed);
     let mut out = Benchwork::default();
-    if lines.is_empty() {
+    // The modules drawn by hand first.
+    for d in &layout.modules {
+        let (min, max) = d.rect();
+        out.modules.push(Module {
+            name: d.name.clone(),
+            min,
+            max,
+            drawn: Some(d.id),
+            style: d.style.unwrap_or(s.style),
+            top_height: d.top_height.unwrap_or(s.top_height),
+            legs: d.legs.as_ref().map(|l| l.iter().map(|p| min + *p).collect()),
+        });
+    }
+    if lines.is_empty() && out.modules.is_empty() {
         return out;
     }
+    // Then modules for the track outside them.
     let footprint = union_all(lines.iter().map(|l| strip(l, l.half_bed + s.margin)));
-    let Some(bounds) = footprint.bounding_rect() else {
-        return out;
-    };
-    let (lo, hi) = (
-        DVec2::new(bounds.min().x, bounds.min().y),
-        DVec2::new(bounds.max().x, bounds.max().y),
-    );
-    let size = hi - lo;
-    let (max_x, max_y) = if size.x >= size.y {
-        (s.max_module_length, s.max_module_width)
-    } else {
-        (s.max_module_width, s.max_module_length)
-    };
-    let xs = joints(lo.x, hi.x, max_x, &lines, true);
-    let ys = joints(lo.y, hi.y, max_y, &lines, false);
-
-    // Cells with track in them become modules, trimmed on their open sides.
-    let (nx, ny) = (xs.len() - 1, ys.len() - 1);
-    let mut cells: Vec<Option<(DVec2, DVec2)>> = vec![None; nx * ny];
-    for j in 0..ny {
-        for i in 0..nx {
-            let (a, b) = (DVec2::new(xs[i], ys[j]), DVec2::new(xs[i + 1], ys[j + 1]));
-            let clip = footprint.intersection(&rect_poly(a, b));
-            if clip.unsigned_area() < 100.0 {
-                continue;
-            }
-            if let Some(r) = clip.bounding_rect() {
-                cells[j * nx + i] =
-                    Some((DVec2::new(r.min().x, r.min().y), DVec2::new(r.max().x, r.max().y)));
-            }
-        }
-    }
-    let kept = |i: isize, j: isize| {
-        i >= 0
-            && j >= 0
-            && (i as usize) < nx
-            && (j as usize) < ny
-            && cells[j as usize * nx + i as usize].is_some()
-    };
-    let floor10 = |v: f64| (v / 10.0).floor() * 10.0;
-    let ceil10 = |v: f64| (v / 10.0).ceil() * 10.0;
-    for j in 0..ny {
-        for i in 0..nx {
-            let Some((cmin, cmax)) = cells[j * nx + i] else {
+    if (s.fill_rest || out.modules.is_empty()) && !lines.is_empty() {
+        let drawn: Vec<(DVec2, DVec2)> = out.modules.iter().map(|m| (m.min, m.max)).collect();
+        let rest = if drawn.is_empty() {
+            footprint.clone()
+        } else {
+            footprint.difference(&union_all(
+                drawn
+                    .iter()
+                    .map(|&(a, b)| MultiPolygon::new(vec![rect_poly(a, b)])),
+            ))
+        };
+        let mut n = 0;
+        for (min, max) in grid_modules(&rest, &lines, s) {
+            let Some((min, max)) = avoid(min, max, &drawn) else {
                 continue;
             };
-            let (ii, jj) = (i as isize, j as isize);
-            let mut min = DVec2::new(xs[i], ys[j]);
-            let mut max = DVec2::new(xs[i + 1], ys[j + 1]);
-            if !kept(ii - 1, jj) {
-                min.x = min.x.max(floor10(cmin.x));
+            if rest.intersection(&rect_poly(min, max)).unsigned_area() < 100.0 {
+                continue;
             }
-            if !kept(ii + 1, jj) {
-                max.x = max.x.min(ceil10(cmax.x));
-            }
-            if !kept(ii, jj - 1) {
-                min.y = min.y.max(floor10(cmin.y));
-            }
-            if !kept(ii, jj + 1) {
-                max.y = max.y.min(ceil10(cmax.y));
-            }
+            let name = loop {
+                n += 1;
+                let name = format!("M{n}");
+                if !out.modules.iter().any(|m| m.name == name) {
+                    break name;
+                }
+            };
             out.modules.push(Module {
-                name: format!("M{}", out.modules.len() + 1),
+                name,
                 min,
                 max,
+                drawn: None,
+                style: s.style,
+                top_height: s.top_height,
+                legs: None,
             });
         }
     }
+    let module_at = |p: DVec2| out.modules.iter().position(|m| m.contains(p));
 
     let z0 = s.top_height;
     let t = s.sheet_thickness;
-    let frame_top = match s.style {
-        BenchStyle::Table => z0 - t,
-        BenchStyle::OpenGrid => z0 - s.grid_drop,
-    };
     let mut legs: Vec<DVec2> = Vec::new();
     // Frame members risers can stand on (open grid), as centre lines.
     let mut supports: Vec<(DVec2, DVec2)> = Vec::new();
+    let mut parts = Vec::new();
     for (m, module) in out.modules.iter().enumerate() {
-        frame(&mut out.parts, &mut legs, &mut supports, m, module, s, frame_top);
-        if s.style == BenchStyle::Table {
+        let mut own = Vec::new();
+        frame(&mut parts, &mut legs, &mut own, m, module, s);
+        if module.style == BenchStyle::OpenGrid {
+            supports.extend(own);
+        }
+        if module.style == BenchStyle::Table {
             let size = module.max - module.min;
-            out.parts.push(BenchPart {
+            let top = module.top_height;
+            parts.push(BenchPart {
                 kind: BenchPartKind::Top,
                 module: m,
                 outline: rect_outline(module.min, module.max),
                 holes: Vec::new(),
-                z_bottom: z0 - t,
-                z_top: z0,
+                z_bottom: top - t,
+                z_top: top,
                 length: size.x.max(size.y),
                 width: size.x.min(size.y),
                 thickness: t,
@@ -644,32 +685,36 @@ pub fn generate(
             });
         }
     }
+    out.parts = parts;
 
-    // Roadbed: on a table only for raised track, on a grid for all of it.
-    let raised = |l: &Line| l.points.iter().any(|&(_, h)| h.abs() > 0.5);
-    let carried: Vec<&Line> = lines
-        .iter()
-        .filter(|l| l.supported && (s.style == BenchStyle::OpenGrid || raised(l)))
-        .collect();
-    // Level track at one height makes one board; graded track another.
-    let mut piece_lines: BTreeMap<PieceId, Vec<&Line>> = BTreeMap::new();
-    for l in &carried {
-        piece_lines.entry(l.piece).or_default().push(l);
-    }
-    let mut groups: BTreeMap<Option<i64>, Vec<&Line>> = BTreeMap::new();
-    for ls in piece_lines.values() {
-        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
-        for &(_, h) in ls.iter().flat_map(|l| &l.points) {
-            lo = lo.min(h);
-            hi = hi.max(h);
+    // Roadbed: on a table only for track off the table top, on a grid for
+    // all of it.
+    let off_table = |l: &Line, top: f64| l.points.iter().any(|&(_, h)| (z0 + h - top).abs() > 0.5);
+    for (m, module) in out.modules.iter().enumerate() {
+        let carried: Vec<&Line> = lines
+            .iter()
+            .filter(|l| {
+                l.supported && (module.style == BenchStyle::OpenGrid || off_table(l, module.top_height))
+            })
+            .collect();
+        // Level track at one height makes one board; graded track another.
+        let mut piece_lines: BTreeMap<PieceId, Vec<&Line>> = BTreeMap::new();
+        for l in &carried {
+            piece_lines.entry(l.piece).or_default().push(l);
         }
-        let length: f64 = ls.iter().map(|l| l.length()).sum();
-        let key = is_level(lo, hi, length).then(|| lo.round() as i64);
-        groups.entry(key).or_default().extend(ls.iter().copied());
-    }
-    for group in groups.values() {
-        let area = union_all(group.iter().map(|l| strip(l, s.roadbed_half(l.half_bed))));
-        for (m, module) in out.modules.iter().enumerate() {
+        let mut groups: BTreeMap<Option<i64>, Vec<&Line>> = BTreeMap::new();
+        for ls in piece_lines.values() {
+            let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+            for &(_, h) in ls.iter().flat_map(|l| &l.points) {
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+            let length: f64 = ls.iter().map(|l| l.length()).sum();
+            let key = is_level(lo, hi, length).then(|| lo.round() as i64);
+            groups.entry(key).or_default().extend(ls.iter().copied());
+        }
+        for group in groups.values() {
+            let area = union_all(group.iter().map(|l| strip(l, s.roadbed_half(l.half_bed))));
             let clipped = area.intersection(&rect_poly(module.min, module.max));
             for poly in clipped {
                 if poly.unsigned_area() < 100.0 {
@@ -797,30 +842,55 @@ pub fn generate(
         out.parts[i].holes_top = holes;
     }
 
-    // Risers.
-    let mut risers = match s.style {
-        BenchStyle::OpenGrid => grid_risers(&carried, &supports, s),
-        BenchStyle::Table => table_risers(&carried, s),
-    };
-    let base = match s.style {
-        BenchStyle::OpenGrid => frame_top,
-        BenchStyle::Table => z0,
-    };
-    for r in &mut risers {
+    // Risers: on a grid where the track crosses the frame, on a table
+    // along track off the table top.
+    let supported: Vec<&Line> = lines.iter().filter(|l| l.supported).collect();
+    let on_table_off_top: Vec<&Line> = supported
+        .iter()
+        .copied()
+        .filter(|l| {
+            l.points.iter().any(|&(p, h)| {
+                module_at(p).is_some_and(|m| {
+                    let m = &out.modules[m];
+                    m.style == BenchStyle::Table && (z0 + h - m.top_height).abs() > 0.5
+                })
+            })
+        })
+        .collect();
+    let risers: Vec<Riser> = grid_risers(&supported, &supports, s)
+        .into_iter()
+        .filter(|r| module_at(r.at).is_some_and(|m| out.modules[m].style == BenchStyle::OpenGrid))
+        .chain(
+            table_risers(&on_table_off_top, s)
+                .into_iter()
+                .filter(|r| module_at(r.at).is_some_and(|m| out.modules[m].style == BenchStyle::Table)),
+        )
+        .collect();
+    let mut riser_parts = Vec::new();
+    for r in &risers {
+        let m = module_at(r.at).expect("filtered");
+        let module = &out.modules[m];
+        let grid = module.style == BenchStyle::OpenGrid;
+        let base = if grid {
+            module.frame_top(s)
+        } else {
+            module.top_height
+        };
         let top = z0 + r.height - t;
         let height = top - base;
         if height < s.min_riser {
-            let message = if s.style == BenchStyle::OpenGrid {
+            let above_table = z0 + r.height - module.top_height;
+            let message = if grid {
                 format!(
                     "a riser here would be only {height:.0} mm: lower the grid (grid drop) or raise the track"
                 )
             } else {
                 format!(
-                    "the track here is {:.0} mm below the table top: use an open grid",
-                    -r.height
+                    "the track here is {:.0} mm below the table top of {}: use an open grid or lower the module",
+                    -above_table, module.name
                 )
             };
-            if s.style == BenchStyle::OpenGrid || r.height < -0.5 {
+            if grid || above_table < -0.5 {
                 out.warnings.push(BenchWarning {
                     message,
                     at: r.at,
@@ -829,14 +899,9 @@ pub fn generate(
             }
             continue;
         }
-        let module = out
-            .modules
-            .iter()
-            .position(|m| r.at.cmpge(m.min).all() && r.at.cmple(m.max).all())
-            .unwrap_or(0);
-        out.parts.push(BenchPart {
+        riser_parts.push(BenchPart {
             kind: BenchPartKind::Riser,
-            module,
+            module: m,
             outline: r.outline.clone(),
             holes: Vec::new(),
             z_bottom: base,
@@ -849,6 +914,7 @@ pub fn generate(
             holes_top: Vec::new(),
         });
     }
+    out.parts.extend(riser_parts);
 
     // Roadbed with nothing under it.
     let riser_points: Vec<DVec2> = risers.iter().map(|r| r.at).collect();
@@ -861,8 +927,9 @@ pub fn generate(
             .iter()
             .filter(|v| poly.contains(&Point::new(v.x, v.y)))
             .count();
-        let on_table = s.style == BenchStyle::Table && p.z_bottom - z0 < s.min_riser;
-        let name = &out.modules[p.module].name;
+        let module = &out.modules[p.module];
+        let on_table = module.style == BenchStyle::Table && p.z_bottom - module.top_height < s.min_riser;
+        let name = &module.name;
         let problem = match held {
             0 => Some(format!(
                 "a roadbed board in {name} has no riser under it: add a joist or move the track"
@@ -909,7 +976,146 @@ pub fn generate(
             });
         }
     }
+
+    // Modules drawn on top of each other.
+    let drawn: Vec<&Module> = out.modules.iter().filter(|m| m.drawn.is_some()).collect();
+    for (i, a) in drawn.iter().enumerate() {
+        for b in &drawn[i + 1..] {
+            let (lo, hi) = (a.min.max(b.min), a.max.min(b.max));
+            if hi.x - lo.x > 1.0 && hi.y - lo.y > 1.0 {
+                out.warnings.push(BenchWarning {
+                    message: format!("modules {} and {} overlap", a.name, b.name),
+                    at: (lo + hi) / 2.0,
+                    pieces: Vec::new(),
+                });
+            }
+        }
+    }
+    // Legs placed by hand outside their module.
+    for m in &out.modules {
+        for &leg in m.legs.iter().flatten() {
+            if !m.contains(leg) {
+                out.warnings.push(BenchWarning {
+                    message: format!("a leg of {} is outside the module", m.name),
+                    at: leg,
+                    pieces: Vec::new(),
+                });
+            }
+        }
+    }
+    // Track with no module under it (when the rest isn't filled in).
+    let mut off: Vec<PieceId> = Vec::new();
+    for l in lines.iter().filter(|l| l.supported) {
+        if let Some(&(p, _)) = l.points.iter().find(|(p, _)| module_at(*p).is_none())
+            && !off.contains(&l.piece)
+        {
+            off.push(l.piece);
+            out.warnings.push(BenchWarning {
+                message: format!(
+                    "piece {} is off the benchwork: draw a module under it, or fill the rest automatically",
+                    l.piece.0
+                ),
+                at: p,
+                pieces: vec![l.piece],
+            });
+        }
+    }
     out
+}
+
+/// Modules for the track footprint `area`: as few as fit within the
+/// largest module size, joints off turnouts, trimmed to the track on their
+/// open sides.
+fn grid_modules(area: &MultiPolygon<f64>, lines: &[Line], s: &BenchworkSettings) -> Vec<(DVec2, DVec2)> {
+    let Some(bounds) = area.bounding_rect() else {
+        return Vec::new();
+    };
+    let (lo, hi) = (
+        DVec2::new(bounds.min().x, bounds.min().y),
+        DVec2::new(bounds.max().x, bounds.max().y),
+    );
+    let size = hi - lo;
+    let (max_x, max_y) = if size.x >= size.y {
+        (s.max_module_length, s.max_module_width)
+    } else {
+        (s.max_module_width, s.max_module_length)
+    };
+    let xs = joints(lo.x, hi.x, max_x, lines, true);
+    let ys = joints(lo.y, hi.y, max_y, lines, false);
+    let (nx, ny) = (xs.len() - 1, ys.len() - 1);
+    let mut cells: Vec<Option<(DVec2, DVec2)>> = vec![None; nx * ny];
+    for j in 0..ny {
+        for i in 0..nx {
+            let (a, b) = (DVec2::new(xs[i], ys[j]), DVec2::new(xs[i + 1], ys[j + 1]));
+            let clip = area.intersection(&rect_poly(a, b));
+            if clip.unsigned_area() < 100.0 {
+                continue;
+            }
+            if let Some(r) = clip.bounding_rect() {
+                cells[j * nx + i] =
+                    Some((DVec2::new(r.min().x, r.min().y), DVec2::new(r.max().x, r.max().y)));
+            }
+        }
+    }
+    let kept = |i: isize, j: isize| {
+        i >= 0
+            && j >= 0
+            && (i as usize) < nx
+            && (j as usize) < ny
+            && cells[j as usize * nx + i as usize].is_some()
+    };
+    let floor10 = |v: f64| (v / 10.0).floor() * 10.0;
+    let ceil10 = |v: f64| (v / 10.0).ceil() * 10.0;
+    let mut out = Vec::new();
+    for j in 0..ny {
+        for i in 0..nx {
+            let Some((cmin, cmax)) = cells[j * nx + i] else {
+                continue;
+            };
+            let (ii, jj) = (i as isize, j as isize);
+            let mut min = DVec2::new(xs[i], ys[j]);
+            let mut max = DVec2::new(xs[i + 1], ys[j + 1]);
+            if !kept(ii - 1, jj) {
+                min.x = min.x.max(floor10(cmin.x));
+            }
+            if !kept(ii + 1, jj) {
+                max.x = max.x.min(ceil10(cmax.x));
+            }
+            if !kept(ii, jj - 1) {
+                min.y = min.y.max(floor10(cmin.y));
+            }
+            if !kept(ii, jj + 1) {
+                max.y = max.y.min(ceil10(cmax.y));
+            }
+            out.push((min, max));
+        }
+    }
+    out
+}
+
+/// A generated module cut back so it doesn't overlap the drawn ones:
+/// each overlap is cut off on the side that keeps the most. `None` when
+/// nothing is left.
+fn avoid(mut min: DVec2, mut max: DVec2, drawn: &[(DVec2, DVec2)]) -> Option<(DVec2, DVec2)> {
+    for &(a, b) in drawn {
+        let (lo, hi) = (min.max(a), max.min(b));
+        if hi.x - lo.x <= 1.0 || hi.y - lo.y <= 1.0 {
+            continue;
+        }
+        // Keep the part left of, right of, below or above the drawn module.
+        let options = [
+            (min, DVec2::new(a.x, max.y)),
+            (DVec2::new(b.x, min.y), max),
+            (min, DVec2::new(max.x, a.y)),
+            (DVec2::new(min.x, b.y), max),
+        ];
+        let best = options
+            .into_iter()
+            .filter(|(p, q)| q.x - p.x > 1.0 && q.y - p.y > 1.0)
+            .max_by(|x, y| ((x.1 - x.0).x * (x.1 - x.0).y).total_cmp(&((y.1 - y.0).x * (y.1 - y.0).y)))?;
+        (min, max) = best;
+    }
+    Some((min, max))
 }
 
 /// Track height at the sample nearest to `at`.
@@ -972,8 +1178,8 @@ fn frame(
     m: usize,
     module: &Module,
     s: &BenchworkSettings,
-    frame_top: f64,
 ) {
+    let frame_top = module.frame_top(s);
     let size = module.max - module.min;
     let along_x = size.x >= size.y;
     let (length, width) = (size.x.max(size.y), size.x.min(size.y));
@@ -1045,15 +1251,25 @@ fn frame(
         supports.push((to_world(0.0, v), to_world(length, v)));
     }
 
-    // Legs in the corners and along the long sides.
+    // Legs in the corners and along the long sides, or where placed by
+    // hand. Automatic legs next to a neighbour's are left out.
     let ls = s.leg_size;
-    let (u0, u1) = (fw + ls / 2.0, length - fw - ls / 2.0);
-    let n = (((u1 - u0) / s.leg_spacing).ceil().max(1.0)) as usize;
-    for k in 0..=n {
-        let u = u0 + (u1 - u0) * k as f64 / n as f64;
-        for v in [fw + ls / 2.0, width - fw - ls / 2.0] {
-            let c = to_world(u, v);
-            if legs.iter().any(|l| l.distance(c) < 2.0 * fw + ls + 10.0) {
+    let spots: Vec<(DVec2, bool)> = match &module.legs {
+        Some(placed) => placed.iter().map(|&c| (c, true)).collect(),
+        None => {
+            let (u0, u1) = (fw + ls / 2.0, length - fw - ls / 2.0);
+            let n = (((u1 - u0) / s.leg_spacing).ceil().max(1.0)) as usize;
+            (0..=n)
+                .flat_map(|k| {
+                    let u = u0 + (u1 - u0) * k as f64 / n as f64;
+                    [fw + ls / 2.0, width - fw - ls / 2.0].map(|v| (to_world(u, v), false))
+                })
+                .collect()
+        }
+    };
+    {
+        for (c, by_hand) in spots {
+            if !by_hand && legs.iter().any(|l| l.distance(c) < 2.0 * fw + ls + 10.0) {
                 continue;
             }
             legs.push(c);
@@ -1211,6 +1427,200 @@ mod tests {
             bed_width: 40.0,
             ballasted: false,
         })
+    }
+
+    /// 10 straights along x (0 to 1883 mm), on two drawn modules split at
+    /// x = 1000.
+    fn on_two_drawn_modules() -> Layout {
+        let mut layout = line_of(10);
+        layout.add_module("Left", DVec2::new(-100.0, -150.0), DVec2::new(1000.0, 150.0));
+        layout.add_module("Right", DVec2::new(2000.0, 150.0), DVec2::new(1000.0, -150.0));
+        layout
+    }
+
+    fn count_in(b: &Benchwork, kind: BenchPartKind, module: usize) -> usize {
+        b.parts
+            .iter()
+            .filter(|p| p.kind == kind && p.module == module)
+            .count()
+    }
+
+    #[test]
+    fn drawn_modules_are_built_where_they_are_drawn() {
+        let layout = on_two_drawn_modules();
+        let b = build(&layout, &BenchworkSettings::default());
+        let names: Vec<(&str, bool)> = b
+            .modules
+            .iter()
+            .map(|m| (m.name.as_str(), m.drawn.is_some()))
+            .collect();
+        assert_eq!(
+            names,
+            [("Left", true), ("Right", true)],
+            "nothing left to generate"
+        );
+        // Drawn either way round, the rectangle is the same.
+        assert_eq!(
+            (b.modules[1].min, b.modules[1].max),
+            (DVec2::new(1000.0, -150.0), DVec2::new(2000.0, 150.0))
+        );
+        for m in 0..2 {
+            assert_eq!(count_in(&b, BenchPartKind::Top, m), 1);
+            assert_eq!(count_in(&b, BenchPartKind::SideBeam, m), 2);
+        }
+        // 1100 mm long: four legs at the corners, sides under 1200 mm apart.
+        assert_eq!(count_in(&b, BenchPartKind::Leg, 0), 4);
+        assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+    }
+
+    #[test]
+    fn track_outside_the_drawn_modules_is_filled_in_or_flagged() {
+        let mut layout = line_of(10);
+        layout.add_module("Left", DVec2::new(-100.0, -150.0), DVec2::new(1000.0, 150.0));
+        let b = build(&layout, &BenchworkSettings::default());
+        assert_eq!(b.modules[0].name, "Left");
+        let generated: Vec<&Module> = b.modules.iter().filter(|m| m.drawn.is_none()).collect();
+        assert!(!generated.is_empty());
+        for m in &generated {
+            assert!(m.min.x >= 1000.0 - 0.5, "doesn't overlap Left: {m:?}");
+        }
+        assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+
+        let s = BenchworkSettings {
+            fill_rest: false,
+            ..Default::default()
+        };
+        let b = build(&layout, &s);
+        assert_eq!(b.modules.len(), 1);
+        let off: Vec<&BenchWarning> = b
+            .warnings
+            .iter()
+            .filter(|w| w.message.contains("off the benchwork"))
+            .collect();
+        // Pieces from x = 941.5 on (the one across the edge, and the five after it).
+        assert_eq!(off.len(), 5, "{:?}", b.warnings);
+    }
+
+    #[test]
+    fn a_lowered_module_carries_its_track_on_risers() {
+        let mut layout = on_two_drawn_modules();
+        let right = layout.modules[1].id;
+        let s = BenchworkSettings::default();
+        layout.module_mut(right).unwrap().top_height = Some(s.top_height - 100.0);
+        let b = build(&layout, &s);
+        assert_eq!(count_in(&b, BenchPartKind::Roadbed, 0), 0, "on the table top");
+        assert!(count_in(&b, BenchPartKind::Roadbed, 1) >= 1);
+        let risers: Vec<&BenchPart> = b
+            .parts
+            .iter()
+            .filter(|p| p.kind == BenchPartKind::Riser)
+            .collect();
+        assert!(!risers.is_empty());
+        for r in &risers {
+            assert_eq!(r.module, 1);
+            // From the lowered top up to under the roadbed.
+            assert!(
+                (r.length - (100.0 - s.sheet_thickness)).abs() < 0.5,
+                "{}",
+                r.length
+            );
+            assert!((r.z_bottom - (s.top_height - 100.0)).abs() < 0.5);
+        }
+        let top = b
+            .parts
+            .iter()
+            .find(|p| p.kind == BenchPartKind::Top && p.module == 1)
+            .unwrap();
+        assert!((top.z_top - (s.top_height - 100.0)).abs() < 0.5);
+        let leg = b
+            .parts
+            .iter()
+            .find(|p| p.kind == BenchPartKind::Leg && p.module == 1)
+            .unwrap();
+        assert!((leg.z_top - (s.top_height - 100.0 - s.sheet_thickness)).abs() < 0.5);
+        assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+
+        // Raised instead: the track would be below its top.
+        layout.module_mut(right).unwrap().top_height = Some(s.top_height + 50.0);
+        let b = build(&layout, &s);
+        assert!(
+            b.warnings
+                .iter()
+                .any(|w| w.message.contains("below the table top of Right")),
+            "{:?}",
+            b.warnings
+        );
+    }
+
+    #[test]
+    fn a_module_can_be_an_open_grid_on_a_table_layout() {
+        let mut layout = on_two_drawn_modules();
+        let right = layout.modules[1].id;
+        layout.module_mut(right).unwrap().style = Some(BenchStyle::OpenGrid);
+        let b = build(&layout, &BenchworkSettings::default());
+        assert_eq!(count_in(&b, BenchPartKind::Top, 0), 1);
+        assert_eq!(count_in(&b, BenchPartKind::Top, 1), 0);
+        assert!(
+            count_in(&b, BenchPartKind::Roadbed, 1) >= 1,
+            "all track on roadbed"
+        );
+        assert_eq!(count_in(&b, BenchPartKind::Roadbed, 0), 0);
+        assert!(count_in(&b, BenchPartKind::Riser, 1) >= 3, "on its joists");
+        assert_eq!(count_in(&b, BenchPartKind::Riser, 0), 0);
+        assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+    }
+
+    #[test]
+    fn legs_go_where_they_are_placed() {
+        let mut layout = on_two_drawn_modules();
+        let left = layout.modules[0].id;
+        // From the module's corner: two at the left end, one in the middle
+        // of the far side (against a wall, say), and one outside by mistake.
+        let spots = [
+            DVec2::new(50.0, 50.0),
+            DVec2::new(50.0, 250.0),
+            DVec2::new(800.0, 250.0),
+            DVec2::new(1300.0, 50.0),
+        ];
+        layout.module_mut(left).unwrap().legs = Some(spots.to_vec());
+        let b = build(&layout, &BenchworkSettings::default());
+        let legs: Vec<DVec2> = b
+            .parts
+            .iter()
+            .filter(|p| p.kind == BenchPartKind::Leg && p.module == 0)
+            .map(|p| p.outline.iter().copied().sum::<DVec2>() / 4.0)
+            .collect();
+        let expected: Vec<DVec2> = spots.iter().map(|p| DVec2::new(-100.0, -150.0) + *p).collect();
+        assert_eq!(legs.len(), 4);
+        for (a, e) in legs.iter().zip(&expected) {
+            assert!(a.distance(*e) < 0.01, "{a} vs {e}");
+        }
+        let outside: Vec<&BenchWarning> = b
+            .warnings
+            .iter()
+            .filter(|w| w.message.contains("outside"))
+            .collect();
+        assert_eq!(outside.len(), 1, "{:?}", b.warnings);
+    }
+
+    #[test]
+    fn overlapping_drawn_modules_are_flagged() {
+        let mut layout = on_two_drawn_modules();
+        layout.add_module("Extra", DVec2::new(900.0, -150.0), DVec2::new(1100.0, 150.0));
+        let b = build(&layout, &BenchworkSettings::default());
+        let overlaps: Vec<&str> = b
+            .warnings
+            .iter()
+            .filter(|w| w.message.contains("overlap"))
+            .map(|w| w.message.as_str())
+            .collect();
+        assert_eq!(
+            overlaps,
+            [
+                "modules Left and Extra overlap",
+                "modules Right and Extra overlap"
+            ]
+        );
     }
 
     #[test]
