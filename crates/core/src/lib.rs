@@ -9,6 +9,7 @@ pub mod geometry;
 pub mod heights;
 pub mod layout;
 pub mod snap;
+pub mod switches;
 
 pub use glam;
 
@@ -24,3 +25,4 @@ pub use layout::{
     ShapeId, ShapeKind, TrackSupport,
 };
 pub use snap::{SnapCandidate, attach_piece, find_snap, flip_piece, joined_to, pose_for_connection};
+pub use switches::{AccessoryProtocol, Port, SwitchControl, SwitchPosition};

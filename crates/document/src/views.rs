@@ -53,7 +53,22 @@ pub struct PieceView {
     pub grade_percent: f64,
     /// benchwork (roadbed, trackbed, risers) or none (a bridge or viaduct).
     pub support: TrackSupport,
+    /// For turnouts and slips: their positions and how they are switched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<SwitchView>,
     pub connectors: Vec<ConnectorView>,
+}
+
+/// A turnout or slip: what positions it has and what switches it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SwitchView {
+    /// Position names, position 0 (the main route) first: straight,
+    /// diverging, left, right.
+    pub positions: Vec<String>,
+    /// Decoder addresses it needs: 1, or 2 for a three-way turnout.
+    pub addresses_needed: usize,
+    /// Decoder address(es), protocol, inverted, switching time; null when not set up yet.
+    pub control: Option<crate::SwitchControl>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

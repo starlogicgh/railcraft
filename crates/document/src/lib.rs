@@ -8,6 +8,9 @@
 mod views;
 
 pub use railcraft_core::TrackSupport;
+pub use railcraft_core::switches::{
+    AccessoryProtocol, DEFAULT_SWITCH_TIME_MS, Port, SwitchControl, SwitchPosition,
+};
 pub use views::*;
 
 use railcraft_catalog::{CatalogPiece, Category, TrackSystem, builtin_systems};
@@ -93,6 +96,8 @@ pub enum OpError {
     NotOpenEnd { piece: u64, connector: usize },
     #[error("no pieces given")]
     NoPieces,
+    #[error("piece {piece}: {message}")]
+    Switch { piece: u64, message: String },
     #[error("invalid shape: {0}")]
     InvalidShape(String),
     #[error("invalid benchwork setting: {0}")]
@@ -418,6 +423,14 @@ impl Document {
             height_mm: p.height,
             grade_percent: round(self.report.grades.get(&p.id).copied().unwrap_or(0.0)),
             support: p.support,
+            switch: {
+                let positions = railcraft_core::switches::positions(&p.geometry);
+                (!positions.is_empty()).then(|| SwitchView {
+                    addresses_needed: railcraft_core::switches::addresses_needed(positions.len()),
+                    positions: positions.into_iter().map(|p| p.name).collect(),
+                    control: p.switch.clone(),
+                })
+            },
             connectors: p
                 .world_connectors()
                 .iter()
@@ -1200,6 +1213,31 @@ impl Document {
         }
         self.changed();
         Ok(())
+    }
+
+    /// Set how a turnout or slip is switched (decoder address(es), outputs,
+    /// switching time), or `None` to remove it.
+    pub fn set_switch_control(&mut self, id: u64, control: Option<SwitchControl>) -> Result<(), OpError> {
+        let piece = self.editable_piece(id)?;
+        let positions = railcraft_core::switches::positions(&piece.geometry).len();
+        if positions == 0 {
+            return Err(OpError::Switch {
+                piece: id,
+                message: "this piece doesn't switch; only turnouts and slips have decoder addresses".into(),
+            });
+        }
+        if let Some(c) = &control {
+            railcraft_core::switches::check(c, positions)
+                .map_err(|message| OpError::Switch { piece: id, message })?;
+        }
+        self.layout.piece_mut(PieceId(id)).expect("checked").switch = control;
+        self.changed();
+        Ok(())
+    }
+
+    /// The positions a turnout or slip can be in (empty for other track).
+    pub fn switch_positions(&self, id: u64) -> Result<Vec<SwitchPosition>, OpError> {
+        Ok(railcraft_core::switches::positions(&self.placed(id)?.geometry))
     }
 
     // --- Shapes --------------------------------------------------------------------

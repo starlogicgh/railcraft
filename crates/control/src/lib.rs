@@ -1,34 +1,26 @@
-//! Train control: blocks, turnouts, signals, routes and automation.
+//! Train control.
 //!
-//! The controller reads these from the design file's logical layer,
-//! so a layout can be driven as soon as it is designed.
-//! Placeholder types for now.
+//! One [`Controller`] owns everything that changes while trains run: track
+//! power, where the turnouts stand, the locos' speeds, feedback, and later
+//! reservations and jobs. People (the UI), agents (MCP) and automation never
+//! change that state themselves: they send it a [`Request`], and get back
+//! either an answer or a [`Refusal`] that says why. Because only the
+//! controller decides, interlocking is checked in exactly one place.
+//!
+//! The [`Controller`] itself is plain logic with the time passed in, so
+//! whole scenarios can be tested without threads. A [`ControllerHandle`]
+//! runs it on its own thread next to the command station link, and
+//! publishes a read-only [`Snapshot`] after every change for the UI and
+//! agents to read.
 
-use railcraft_core::PieceId;
-use serde::{Deserialize, Serialize};
+mod config;
+mod controller;
+mod handle;
+mod snapshot;
 
-/// A digital accessory or feedback address on the command station.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Address(pub u16);
-
-/// A section of track that holds at most one train.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Block {
-    pub name: String,
-    pub pieces: Vec<PieceId>,
-    /// Occupancy sensors (S88, LocoNet, …) that report a train in this block.
-    pub sensors: Vec<Address>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Turnout {
-    pub name: String,
-    pub piece: PieceId,
-    pub address: Address,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Signal {
-    pub name: String,
-    pub address: Address,
-}
+pub use config::{ControlConfig, SwitchConfig};
+pub use controller::{Controller, Refusal, Request};
+pub use handle::ControllerHandle;
+pub use railcraft_fileformat::OperatingState;
+pub use railcraft_protocols::{Direction, LocoAddress, LocoProtocol, MAX_SPEED};
+pub use snapshot::{FeedbackState, LocoState, LogEntry, LogKind, Power, Snapshot, SwitchState};

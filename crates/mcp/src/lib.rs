@@ -62,6 +62,8 @@ roadbed without support, turnouts across module joints). Pieces set to support n
 set_track_support get no roadbed, trackbed or risers (bridges, viaducts). It is drawn on its own generated \
 layers (frame, table top, risers, roadbed, trackbed = cork underlay): hide, lock or move them \
 with update_layer and move_layer, but they can't be drawn on or deleted. \
+Turnouts and slips get their accessory decoder address(es) with set_switch_control; \
+get_layout shows each switch piece's positions (straight, diverging, left, right) and settings. \
 The human user sees every change live in the RailCraft window.";
 
 /// Called after every change, e.g. to make the GUI redraw.
@@ -204,6 +206,23 @@ pub struct UpdateBlockParams {
 pub struct BlockParams {
     /// Block id from get_layout.
     pub block: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetSwitchParams {
+    /// Piece id of a turnout or slip, from get_layout.
+    pub piece: u64,
+    /// Decoder address(es): one for a turnout or slip, two for a three-way
+    /// turnout (left drive first). Empty to remove the settings.
+    pub addresses: Vec<u16>,
+    /// mm (Märklin Motorola, 1–320; the default) or dcc (1–2048).
+    #[serde(default)]
+    pub protocol: railcraft_document::AccessoryProtocol,
+    /// Swap green (straight) and red (diverging), for a drive mounted the other way round.
+    #[serde(default)]
+    pub inverted: bool,
+    /// How long the coil is powered, ms (default 200).
+    pub switch_time_ms: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -605,6 +624,30 @@ impl RailCraftServer {
             |d| d.set_track_support(&p.pieces, p.support),
             format!("Set the support of {n} piece(s) to {:?}.", p.support).to_lowercase(),
         )
+    }
+
+    #[tool(
+        description = "Set how a turnout or slip is switched: its accessory decoder address(es) (one, or two for a three-way turnout), protocol (mm or dcc), inverted, switching time. get_layout shows each switch piece's positions and settings. Empty addresses remove the settings."
+    )]
+    async fn set_switch_control(&self, Parameters(p): Parameters<SetSwitchParams>) -> Result<String, String> {
+        let control = (!p.addresses.is_empty()).then(|| railcraft_document::SwitchControl {
+            protocol: p.protocol,
+            addresses: p.addresses.clone(),
+            inverted: p.inverted,
+            switch_time_ms: p
+                .switch_time_ms
+                .unwrap_or(railcraft_document::DEFAULT_SWITCH_TIME_MS),
+        });
+        let message = match &control {
+            Some(c) => format!(
+                "Piece {} is switched by {} address {:?}.",
+                p.piece,
+                c.protocol.label(),
+                c.addresses
+            ),
+            None => format!("Removed the switch settings of piece {}.", p.piece),
+        };
+        self.done(|d| d.set_switch_control(p.piece, control), message)
     }
 
     // --- Shapes ---

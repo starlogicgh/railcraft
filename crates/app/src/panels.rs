@@ -10,8 +10,8 @@ use eframe::egui::{self, Color32, Margin, Rect, RichText, Sense, Stroke, pos2, v
 use railcraft_catalog::Category;
 use railcraft_core::{BenchPartKind, BenchStyle, Color, TrackSupport, TrackbedMode};
 use railcraft_document::{
-    BenchworkChanges, BlockChanges, Document, LayerChanges, LayerKindView, LayerView, PieceView,
-    ShapeGeometry, ShapeStyle,
+    AccessoryProtocol, BenchworkChanges, BlockChanges, DEFAULT_SWITCH_TIME_MS, Document, LayerChanges,
+    LayerKindView, LayerView, PieceView, ShapeGeometry, ShapeStyle, SwitchControl, SwitchView,
 };
 
 /// A change chosen inside a row, applied after the row is drawn.
@@ -501,7 +501,85 @@ impl RailCraftApp {
                     }
                     ui.end_row();
                 }
+
+                if let [p] = pieces.as_slice()
+                    && let Some(sw) = &p.switch
+                {
+                    self.switch_rows(ui, doc, p.id, sw);
+                }
             });
+    }
+
+    /// Decoder settings of a turnout or slip: protocol, address(es),
+    /// inverted, switching time.
+    fn switch_rows(&mut self, ui: &mut egui::Ui, doc: &mut Document, id: u64, sw: &SwitchView) {
+        ui.label(weak("Positions"));
+        ui.label(sw.positions.join(", "));
+        ui.end_row();
+
+        ui.label(weak("Decoder")).on_hover_text(
+            "The accessory decoder that switches this piece. The controller uses it to set routes",
+        );
+        let mut control = sw.control.clone();
+        let mut is_set = control.is_some();
+        let label = if is_set { "set" } else { "not set up" };
+        if ui.checkbox(&mut is_set, label).changed() {
+            control = is_set.then(|| SwitchControl {
+                protocol: AccessoryProtocol::Mm,
+                addresses: (1..=sw.addresses_needed as u16).collect(),
+                inverted: false,
+                switch_time_ms: DEFAULT_SWITCH_TIME_MS,
+            });
+        }
+        ui.end_row();
+
+        if let Some(c) = control.as_mut() {
+            ui.label(weak("Protocol"));
+            egui::ComboBox::from_id_salt("switch_protocol")
+                .selected_text(c.protocol.label())
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    for proto in AccessoryProtocol::ALL {
+                        ui.selectable_value(&mut c.protocol, proto, proto.label());
+                    }
+                });
+            ui.end_row();
+
+            let max = c.protocol.max_address();
+            for a in &mut c.addresses {
+                *a = (*a).clamp(1, max);
+            }
+            let names = if c.addresses.len() > 1 {
+                vec!["Left drive", "Right drive"]
+            } else {
+                vec!["Address"]
+            };
+            for (a, name) in c.addresses.iter_mut().zip(names) {
+                ui.label(weak(name));
+                ui.add(egui::DragValue::new(a).range(1..=max).speed(0.2));
+                ui.end_row();
+            }
+
+            ui.label(weak("Inverted"))
+                .on_hover_text("Swap green and red, for a drive mounted the other way round");
+            ui.checkbox(&mut c.inverted, "swap green / red");
+            ui.end_row();
+
+            ui.label(weak("Switch time"))
+                .on_hover_text("How long the coil is powered");
+            ui.add(
+                egui::DragValue::new(&mut c.switch_time_ms)
+                    .range(20..=5000)
+                    .speed(5.0)
+                    .suffix(" ms"),
+            );
+            ui.end_row();
+        }
+
+        if control != sw.control {
+            let r = doc.set_switch_control(id, control);
+            self.report(r);
+        }
     }
 
     fn shape_properties(&mut self, ui: &mut egui::Ui, doc: &mut Document, id: u64) {

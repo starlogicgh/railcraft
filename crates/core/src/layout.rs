@@ -125,6 +125,9 @@ pub struct PlacedPiece {
     /// (a bridge or viaduct).
     #[serde(default, skip_serializing_if = "TrackSupport::is_default")]
     pub support: TrackSupport,
+    /// How a turnout or slip is switched: decoder address(es) and outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<crate::switches::SwitchControl>,
 }
 
 /// What carries a piece of track.
@@ -432,6 +435,7 @@ impl Layout {
             block: None,
             height: None,
             support: TrackSupport::Benchwork,
+            switch: None,
         });
         id
     }

@@ -3391,7 +3391,12 @@ name = "railcraft-control"
 version = "0.1.0"
 dependencies = [
  "railcraft-core",
+ "railcraft-fileformat",
+ "railcraft-protocols",
+ "schemars",
  "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3458,6 +3463,10 @@ dependencies = [
 name = "railcraft-protocols"
 version = "0.1.0"
 dependencies = [
+ "railcraft-core",
+ "schemars",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

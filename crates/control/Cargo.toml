@@ -1,6 +1,6 @@
 [package]
 name = "railcraft-control"
-description = "Blocks, routes, interlocking and automation"
+description = "Train control: the controller core, interlocking and automation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,14 @@ publish.workspace = true
 
 [dependencies]
 railcraft-core.workspace = true
+railcraft-fileformat.workspace = true
+railcraft-protocols.workspace = true
+schemars.workspace = true
 serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

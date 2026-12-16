@@ -30,6 +30,10 @@ async fn call(client: &Client, tool: &'static str, args: Value) -> CallToolResul
         .expect("call succeeds at protocol level")
 }
 
+fn text(result: &CallToolResult) -> String {
+    format!("{:?}", result.content)
+}
+
 fn structured(result: &CallToolResult) -> &Value {
     assert_ne!(result.is_error, Some(true), "tool failed: {result:?}");
     result.structured_content.as_ref().expect("structured result")
@@ -62,6 +66,7 @@ async fn agent_builds_a_siding() {
         "delete_block",
         "set_pieces_block",
         "set_track_support",
+        "set_switch_control",
         "add_shape",
         "update_shape",
         "delete_shapes",
@@ -115,6 +120,39 @@ async fn agent_builds_a_siding() {
 
     // The shared document (what the GUI draws) sees the same layout.
     assert_eq!(doc.lock().unwrap().layout().pieces.len(), 3);
+
+    // The turnout gets its decoder address; a straight can't have one.
+    let r = call(
+        &client,
+        "set_switch_control",
+        json!({"piece": t_id, "addresses": [12], "inverted": true}),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    let layout = call(&client, "get_layout", json!({})).await;
+    let pieces = structured(&layout)["pieces"].as_array().unwrap().clone();
+    let turnout = pieces.iter().find(|p| p["id"] == json!(t_id)).unwrap();
+    assert_eq!(turnout["switch"]["positions"], json!(["straight", "diverging"]));
+    assert_eq!(turnout["switch"]["control"]["addresses"], json!([12]));
+    assert_eq!(turnout["switch"]["control"]["protocol"], json!("mm"));
+    assert_eq!(turnout["switch"]["control"]["switch_time_ms"], json!(200));
+    let straight = pieces.iter().find(|p| p["id"] != json!(t_id)).unwrap();
+    assert!(straight.get("switch").is_none());
+    let bad = call(
+        &client,
+        "set_switch_control",
+        json!({"piece": t_id, "addresses": [400]}),
+    )
+    .await;
+    assert_eq!(bad.is_error, Some(true));
+    assert!(text(&bad).contains("1–320"), "{}", text(&bad));
+    let bad = call(
+        &client,
+        "set_switch_control",
+        json!({"piece": straight["id"], "addresses": [3]}),
+    )
+    .await;
+    assert!(text(&bad).contains("doesn't switch"), "{}", text(&bad));
 
     client.cancel().await.ok();
 }
