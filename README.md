@@ -86,3 +86,8 @@ claude mcp add --transport http railcraft-trains http://127.0.0.1:7421/mcp
 
 A collection is a plain SQLite file (`.sqlite`) that any SQLite tool can read; see
 [docs/train-library.md](docs/train-library.md).
+
+## Licence
+
+MIT: anyone may use, change and share the code, as long as they keep the
+copyright notice and licence text. See [LICENSE](LICENSE).
