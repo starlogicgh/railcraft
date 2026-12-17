@@ -1,6 +1,6 @@
 # Benchwork boards drawn by hand
 
-Status: planned; nothing built yet. Follows on from
+Status: steps 1 to 3 built (core model and generator, document operations and MCP tools, the designer); step 4 to do. Follows on from
 [benchwork-modules.md](benchwork-modules.md).
 
 ## What it is
@@ -52,10 +52,12 @@ a warning, not a silent change.
 
 1. **Core model and generator** (`railcraft-core`)
    - `BenchModule.by_hand: bool` and `BenchModule.boards: Vec<HandBoard>`.
-   - `HandBoard { id, kind: Beam | Joist | Leg | Riser | Sheet, a, b: DVec2
-     (ends; for a sheet its outline), section: Option<(thickness, depth)>,
-     on_edge: bool, top: Option<f64>, bottom: Option<f64> }`. `None` means
-     the default above.
+   - `HandBoard { id, kind, a, b, outline, holes, w, d, top, bottom }`: all
+     timber is a centre line `a`–`b` in plan with a width `w` across it (a
+     leg is a short line, a riser a line across the track); beams and
+     joists are `d` deep, sheets are their `outline`, `d` thick. `None`
+     means the default above. The kinds are the generated ones (side beam,
+     end beam, joist, leg, riser, top, roadbed).
    - The generator turns a by-hand module's boards into parts on the right
      layer, with real outlines, lengths and heights, and skips generating
      frame, legs, top, risers and roadbed for it. The checks run as usual.

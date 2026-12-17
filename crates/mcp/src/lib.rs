@@ -7,10 +7,11 @@
 //! stdio.
 
 use railcraft_document::{
-    BenchworkChanges, BenchworkView, BlockChanges, BlockView, ConnectResult, ConnectionPlan, DeleteResult,
-    Document, EndRef, HeightRulesView, LayerChanges, LayerKindView, LayerView, LayoutView, ModelExport,
-    ModelFormat, ModelGroup, ModuleChanges, ModuleView, OpError, PartLine, PieceInfo, PieceView, Placement,
-    ShapeGeometry, ShapeStyle, ShapeView, SharedDocument, SystemInfo, TrackSupport,
+    BenchworkChanges, BenchworkView, BlockChanges, BlockView, BoardChanges, BoardView, ConnectResult,
+    ConnectionPlan, DeleteResult, Document, EndRef, HeightRulesView, LayerChanges, LayerKindView, LayerView,
+    LayoutView, ModelExport, ModelFormat, ModelGroup, ModuleChanges, ModuleView, OpError, PartLine,
+    PieceInfo, PieceView, Placement, ShapeGeometry, ShapeStyle, ShapeView, SharedDocument, SystemInfo,
+    TrackSupport,
 };
 use rmcp::{
     Json, ServerHandler, ServiceExt,
@@ -67,6 +68,10 @@ are), each with its own name, height, style (table or open grid) and legs (add_l
 move_leg, remove_leg). Track outside the drawn modules is filled in with generated modules, \
 or flagged when set_benchwork fill_rest is false. modules_from_generated turns the generated \
 modules into drawn ones to start from. \
+A drawn module can be built board by board (build_by_hand): its boards start as a copy of \
+what was generated, then add_board, update_board and delete_board place every beam, joist, \
+leg, riser, top and roadbed exactly (x, y and heights in mm; sizes and heights left out \
+follow the module, follow puts them back). generate_again throws its boards away. \
 The human user sees every change live in the RailCraft window.";
 
 /// Called after every change, e.g. to make the GUI redraw.
@@ -323,6 +328,35 @@ pub struct RemoveLegParams {
     pub module: u64,
     /// The leg's index in the module's legs (get_benchwork).
     pub leg: usize,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddBoardParams {
+    /// Module id from get_benchwork (a module built by hand).
+    pub module: u64,
+    /// side_beam, end_beam, joist, leg or riser (timber: give x1, y1 and
+    /// x2, y2 or length and angle), or top or roadbed (sheets: give outline).
+    pub kind: railcraft_document::BenchPartKind,
+    #[serde(flatten)]
+    pub board: BoardChanges,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateBoardParams {
+    /// Module id from get_benchwork (a module built by hand).
+    pub module: u64,
+    /// Board id from the module's boards in get_benchwork.
+    pub board: u64,
+    #[serde(flatten)]
+    pub changes: BoardChanges,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BoardParams {
+    /// Module id from get_benchwork (a module built by hand).
+    pub module: u64,
+    /// Board id from the module's boards in get_benchwork.
+    pub board: u64,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -622,6 +656,39 @@ impl RailCraftServer {
     )]
     async fn remove_leg(&self, Parameters(p): Parameters<RemoveLegParams>) -> ToolResult<ModuleView> {
         self.edit(|d| d.remove_leg(p.module, p.leg))
+    }
+
+    #[tool(
+        description = "Build a drawn module board by board. Its boards start as a copy of what was generated for it (same cut list), listed in get_benchwork with ids; change them with add_board, update_board and delete_board. Only the trackbed stays generated."
+    )]
+    async fn build_by_hand(&self, Parameters(p): Parameters<ModuleParams>) -> ToolResult<ModuleView> {
+        self.edit(|d| d.build_by_hand(p.module))
+    }
+
+    #[tool(
+        description = "Go back to a generated frame for a module built by hand. Its hand-made boards are thrown away."
+    )]
+    async fn generate_again(&self, Parameters(p): Parameters<ModuleParams>) -> ToolResult<ModuleView> {
+        self.edit(|d| d.generate_again(p.module))
+    }
+
+    #[tool(
+        description = "Add a board to a module built by hand. Timber (side_beam, end_beam, joist, leg, riser) is a centre line from x1, y1 to x2, y2 (or a length in mm and an angle in radians) with a width across it; beams and joists lie along it, legs and risers stand up. A sheet (top, roadbed) is an outline. width, depth, top and bottom (heights above the floor, mm) left out follow the module and the settings: a beam sits in the frame, a leg goes from the floor to the frame, a riser up to the roadbed under the track, roadbed follows the track."
+    )]
+    async fn add_board(&self, Parameters(p): Parameters<AddBoardParams>) -> ToolResult<BoardView> {
+        self.edit(|d| d.add_board(p.module, p.kind, &p.board))
+    }
+
+    #[tool(
+        description = "Change a board of a module built by hand: its ends (x1, y1, x2, y2), length or angle (radians), outline (sheets), dx/dy to move it, width, depth, top and bottom in mm. follow: [\"top\", ...] lets those follow the module and the settings again."
+    )]
+    async fn update_board(&self, Parameters(p): Parameters<UpdateBoardParams>) -> ToolResult<BoardView> {
+        self.edit(|d| d.update_board(p.module, p.board, &p.changes))
+    }
+
+    #[tool(description = "Delete a board of a module built by hand.")]
+    async fn delete_board(&self, Parameters(p): Parameters<BoardParams>) -> ToolResult<ModuleView> {
+        self.edit(|d| d.delete_board(p.module, p.board))
     }
 
     #[tool(

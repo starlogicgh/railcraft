@@ -418,6 +418,85 @@ pub struct ModuleView {
     pub legs: Vec<[f64; 2]>,
     /// Legs placed by hand rather than spread automatically.
     pub legs_by_hand: bool,
+    /// Built board by board (build_by_hand): `boards` are its frame, legs,
+    /// top, roadbed and risers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_hand: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boards: Vec<BoardView>,
+}
+
+/// A board of a module built by hand, with its sizes and heights as built.
+/// Timber (beams, joists, legs, risers) is a centre line in plan from
+/// (x1, y1) to (x2, y2) with a width across it; a sheet (top, roadbed) is
+/// its outline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BoardView {
+    pub id: u64,
+    pub kind: BenchPartKind,
+    /// The generated layer it is drawn on.
+    pub layer: BenchLayer,
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+    /// Along its centre line, mm, and its direction, radians
+    /// counter-clockwise from +x (timber).
+    pub length: f64,
+    pub angle: f64,
+    /// Sheets: the outline; timber: its footprint. Layout mm.
+    pub outline: Vec<[f64; 2]>,
+    /// Width across the line, and depth of a beam or joist (thickness of a
+    /// sheet), mm.
+    pub width: f64,
+    pub depth: f64,
+    /// Heights above the floor as built, mm.
+    pub z_bottom: f64,
+    pub z_top: f64,
+    /// Which of width, depth, top and bottom were set rather than following
+    /// the module and the settings.
+    pub set: Vec<BoardField>,
+}
+
+/// A size or height of a board that can follow the module and the
+/// settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardField {
+    Width,
+    Depth,
+    Top,
+    Bottom,
+}
+
+/// Changes to a board built by hand; leave out what stays the same.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BoardChanges {
+    /// Another kind of the same family (timber stays timber).
+    pub kind: Option<BenchPartKind>,
+    /// Timber: the ends of its centre line, layout mm.
+    pub x1: Option<f64>,
+    pub y1: Option<f64>,
+    pub x2: Option<f64>,
+    pub y2: Option<f64>,
+    /// Timber: length along its line, mm (the second end moves), and
+    /// direction, radians counter-clockwise from +x (turning about the
+    /// first end).
+    pub length: Option<f64>,
+    pub angle: Option<f64>,
+    /// Sheets: the outline, layout mm, at least three points.
+    pub outline: Option<Vec<[f64; 2]>>,
+    /// Move the whole board by this much, mm.
+    pub dx: Option<f64>,
+    pub dy: Option<f64>,
+    /// Sizes and heights, mm.
+    pub width: Option<f64>,
+    pub depth: Option<f64>,
+    pub top: Option<f64>,
+    pub bottom: Option<f64>,
+    /// Let these follow the module and the settings again.
+    #[serde(default)]
+    pub follow: Vec<BoardField>,
 }
 
 /// Changes to a module drawn by hand; leave out what stays the same.
@@ -465,6 +544,10 @@ pub struct BenchPartView {
     pub thickness: f64,
     /// Track pieces it carries.
     pub pieces: Vec<u64>,
+    /// The board built by hand it is (in its module's boards); none when
+    /// generated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

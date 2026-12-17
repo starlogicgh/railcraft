@@ -6,7 +6,7 @@ use railcraft_core::{
     BenchLayer, BenchPart, BenchPartKind, Benchwork, Color, HeightConflict, Layer, LayerKind, Layout,
     PieceGeometry, PieceId, PlacedPiece, Pose, Shape, ShapeKind, glam::DVec2, snap::free_connectors,
 };
-use railcraft_document::{Document, EndRef, ShapeGeometry};
+use railcraft_document::{BoardChanges, Document, EndRef, ShapeGeometry};
 
 /// The plan's colours follow the theme.
 fn pal() -> &'static crate::theme::Palette {
@@ -21,16 +21,18 @@ pub enum Tool {
     Polyline,
     Text,
     Module,
+    Board,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 6] = [
+    pub const ALL: [Tool; 7] = [
         Tool::Select,
         Tool::Rect,
         Tool::Polygon,
         Tool::Polyline,
         Tool::Text,
         Tool::Module,
+        Tool::Board,
     ];
 
     pub fn label(self) -> &'static str {
@@ -41,6 +43,7 @@ impl Tool {
             Tool::Polyline => "Line (L)",
             Tool::Text => "Text (T)",
             Tool::Module => "Benchwork module (M)",
+            Tool::Board => "Board (B)",
         }
     }
 
@@ -53,6 +56,10 @@ impl Tool {
             Tool::Text => "Click to place a label, then edit its text in the inspector",
             Tool::Module => {
                 "Drag to draw a benchwork module; it snaps to 10 mm and to the edges of other modules"
+            }
+            Tool::Board => {
+                "In a module built by hand: click where it starts and where it ends (a leg: one click; \
+                 sheets: the corners, double-click to finish). Snaps to boards and 1 mm; Shift: 15° steps"
             }
         }
     }
@@ -133,6 +140,27 @@ pub struct CanvasState {
     pub hover_piece: Option<u64>,
     /// A drawn module or one of its legs being dragged.
     module_drag: Option<ModuleDrag>,
+    /// What the board tool draws, and a length typed for it (0: where the
+    /// pointer is).
+    pub board_kind: BenchPartKind,
+    pub board_length: f64,
+    /// A board built by hand, or one of its ends, being dragged.
+    board_drag: Option<BoardDrag>,
+}
+
+#[derive(Debug, Clone)]
+struct BoardDrag {
+    module: u64,
+    board: u64,
+    /// Which end (0 or 1), or `None`: the whole board.
+    end: Option<usize>,
+    from: DVec2,
+    a: DVec2,
+    b: DVec2,
+    /// The first point of a sheet's outline (what snaps when it moves).
+    anchor: DVec2,
+    /// How far it has moved (whole board) or where the end is now.
+    now: DVec2,
 }
 
 /// What part of a drawn module is being dragged.
@@ -175,6 +203,9 @@ impl Default for CanvasState {
             hover: None,
             hover_piece: None,
             module_drag: None,
+            board_kind: BenchPartKind::Joist,
+            board_length: 0.0,
+            board_drag: None,
         }
     }
 }
@@ -188,10 +219,14 @@ impl CanvasState {
 
     /// Cancel a drawing in progress. Returns whether there was one.
     pub fn cancel_draft(&mut self) -> bool {
-        let had = !self.draft.is_empty() || self.drag_from.is_some() || self.module_drag.is_some();
+        let had = !self.draft.is_empty()
+            || self.drag_from.is_some()
+            || self.module_drag.is_some()
+            || self.board_drag.is_some();
         self.draft.clear();
         self.drag_from = None;
         self.module_drag = None;
+        self.board_drag = None;
         had
     }
 }
@@ -242,6 +277,20 @@ pub enum CanvasEvent {
         id: u64,
         leg: usize,
         at: DVec2,
+    },
+    /// A board drawn with the board tool: timber from `a` to `b`, or a
+    /// sheet with `outline`. The app finds the module it is in.
+    AddBoard {
+        kind: BenchPartKind,
+        a: DVec2,
+        b: DVec2,
+        outline: Vec<DVec2>,
+    },
+    /// A board built by hand moved, or one of its ends.
+    UpdateBoard {
+        module: u64,
+        board: u64,
+        changes: Box<BoardChanges>,
     },
 }
 
@@ -320,8 +369,108 @@ pub fn show(
         .hover_pos()
         .or(response.interact_pointer_pos())
         .map(|p| view.to_world(rect, p));
+    // --- Boards built by hand: what they snap to, and dragging them -----------------
+    let corners: Vec<(u64, DVec2)> = bench_parts_by_board(doc)
+        .flat_map(|(b, p)| p.outline.iter().map(move |&q| (b, q)))
+        .chain(
+            layout
+                .modules
+                .iter()
+                .flat_map(|m| m.boards.iter().flat_map(|b| [(b.id, b.a), (b.id, b.b)])),
+        )
+        .collect();
+    let edges: Vec<(u64, DVec2, DVec2)> = bench_parts_by_board(doc)
+        .flat_map(|(b, p)| {
+            let n = p.outline.len();
+            (0..n).map(move |i| (b, p.outline[i], p.outline[(i + 1) % n]))
+        })
+        .collect();
+    let snap_to = |w: DVec2, skip: Option<u64>| snap_board(w, &corners, &edges, skip, snap_tol);
     if state.tool == Tool::Select
         && state.show_benchwork
+        && response.drag_started_by(egui::PointerButton::Primary)
+        && !modifiers.shift
+        && let (Some(module), Some(board)) = (sel.module, sel.board)
+        && let Some(b) = layout
+            .module(module)
+            .and_then(|m| m.boards.iter().find(|x| x.id == board))
+        && let Some(w) = response.interact_pointer_pos().map(|p| view.to_world(rect, p))
+    {
+        let s = &layout.benchwork;
+        let reach = grab_px + b.width(s) / 2.0;
+        let end = if b.kind.is_sheet() {
+            None
+        } else if b.a.distance(w) <= reach {
+            Some(0)
+        } else if b.b.distance(w) <= reach {
+            Some(1)
+        } else {
+            None
+        };
+        if end.is_some() || on_outline(&b.footprint(s), w, grab_px) {
+            state.board_drag = Some(BoardDrag {
+                module,
+                board,
+                end,
+                from: w,
+                a: b.a,
+                b: b.b,
+                anchor: b.outline.first().copied().unwrap_or(b.a),
+                now: match end {
+                    Some(0) => b.a,
+                    Some(_) => b.b,
+                    None => DVec2::ZERO,
+                },
+            });
+        }
+    }
+    if let Some(drag) = &mut state.board_drag
+        && let Some(w) = pointer_now
+    {
+        let d = w - drag.from;
+        drag.now = match drag.end {
+            Some(0) => snap_to(drag.a + d, Some(drag.board)),
+            Some(_) => snap_to(drag.b + d, Some(drag.board)),
+            None => {
+                let moved = drag.anchor + d;
+                snap_to(moved, Some(drag.board)) - drag.anchor
+            }
+        };
+    }
+    if response.drag_stopped()
+        && let Some(drag) = state.board_drag.take()
+    {
+        let changes = match drag.end {
+            Some(0) if drag.now != drag.a => Some(BoardChanges {
+                x1: Some(drag.now.x),
+                y1: Some(drag.now.y),
+                ..Default::default()
+            }),
+            Some(1) if drag.now != drag.b => Some(BoardChanges {
+                x2: Some(drag.now.x),
+                y2: Some(drag.now.y),
+                ..Default::default()
+            }),
+            None if drag.now != DVec2::ZERO => Some(BoardChanges {
+                dx: Some(drag.now.x),
+                dy: Some(drag.now.y),
+                ..Default::default()
+            }),
+            _ => None,
+        };
+        if let Some(changes) = changes {
+            events.push(CanvasEvent::UpdateBoard {
+                module: drag.module,
+                board: drag.board,
+                changes: Box::new(changes),
+            });
+        }
+    }
+
+    if state.tool == Tool::Select
+        && state.show_benchwork
+        && state.board_drag.is_none()
+        && sel.board.is_none()
         && response.drag_started_by(egui::PointerButton::Primary)
         && !modifiers.shift
         && let Some(id) = sel.module
@@ -454,6 +603,7 @@ pub fn show(
     let primary_pans = state.tool == Tool::Select
         && !state.box_select
         && state.module_drag.is_none()
+        && state.board_drag.is_none()
         && response.dragged_by(egui::PointerButton::Primary);
     if pan_button || primary_pans {
         let d = response.drag_delta();
@@ -596,6 +746,55 @@ pub fn show(
                 state.draft.clear();
             }
         }
+        Tool::Board => {
+            let kind = state.board_kind;
+            if kind.is_sheet() {
+                if response.clicked()
+                    && let Some(w) = response.interact_pointer_pos().map(world_at)
+                {
+                    state.draft.push(snap_to(w, None));
+                }
+                if response.double_clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    state.draft.dedup_by(|a, b| a.distance(*b) < 1.0);
+                    if state.draft.len() >= 3 {
+                        events.push(CanvasEvent::AddBoard {
+                            kind,
+                            a: DVec2::ZERO,
+                            b: DVec2::ZERO,
+                            outline: std::mem::take(&mut state.draft),
+                        });
+                    }
+                    state.draft.clear();
+                }
+            } else if response.clicked()
+                && let Some(w) = response.interact_pointer_pos().map(world_at)
+            {
+                let w = snap_to(w, None);
+                if kind == BenchPartKind::Leg {
+                    // One click: a leg of the set size, centred there.
+                    let h = DVec2::new(layout.benchwork.leg_size / 2.0, 0.0);
+                    events.push(CanvasEvent::AddBoard {
+                        kind,
+                        a: w - h,
+                        b: w + h,
+                        outline: Vec::new(),
+                    });
+                } else if let Some(&a) = state.draft.first() {
+                    let b = board_end(a, w, modifiers.shift, state.board_length);
+                    if a.distance(b) >= 1.0 {
+                        events.push(CanvasEvent::AddBoard {
+                            kind,
+                            a,
+                            b,
+                            outline: Vec::new(),
+                        });
+                    }
+                    state.draft.clear();
+                } else {
+                    state.draft.push(w);
+                }
+            }
+        }
         Tool::Module => {
             let xs: Vec<f64> = module_rects.iter().flat_map(|r| [r.0.x, r.1.x]).collect();
             let ys: Vec<f64> = module_rects.iter().flat_map(|r| [r.0.y, r.1.y]).collect();
@@ -726,6 +925,73 @@ pub fn show(
             Stroke::new(2.5, pal().selected),
         ));
     }
+    // The selected board's ends, a board being dragged or drawn.
+    if state.show_benchwork {
+        let s = &layout.benchwork;
+        let selected = sel
+            .module
+            .zip(sel.board)
+            .and_then(|(m, b)| layout.module(m).and_then(|m| m.boards.iter().find(|x| x.id == b)));
+        if let Some(b) = selected {
+            let mut shown = b.clone();
+            if let Some(g) = state.board_drag.as_ref().filter(|g| g.board == b.id) {
+                match g.end {
+                    Some(0) => shown.a = g.now,
+                    Some(_) => shown.b = g.now,
+                    None => {
+                        shown.a += g.now;
+                        shown.b += g.now;
+                        for p in &mut shown.outline {
+                            *p += g.now;
+                        }
+                    }
+                }
+                let outline: Vec<Pos2> = shown
+                    .footprint(s)
+                    .iter()
+                    .map(|&q| view.to_screen(rect, q))
+                    .collect();
+                painter.add(egui::Shape::closed_line(
+                    outline,
+                    Stroke::new(2.0, pal().selected),
+                ));
+                if !shown.kind.is_sheet() {
+                    length_label(&painter, rect, view, shown.a, shown.b);
+                }
+            }
+            if !shown.kind.is_sheet() {
+                for p in [shown.a, shown.b] {
+                    let c = view.to_screen(rect, p);
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(c, Vec2::splat(7.0)),
+                        1.0,
+                        pal().selected,
+                    );
+                }
+            }
+        }
+        if state.tool == Tool::Board
+            && !state.board_kind.is_sheet()
+            && let (Some(&a), Some(w)) = (state.draft.first(), pointer_world)
+        {
+            let b = board_end(a, snap_to(w, None), modifiers.shift, state.board_length);
+            let mut preview = railcraft_core::HandBoard::timber(state.board_kind, a, b);
+            preview.w = None;
+            if a.distance(b) >= 1.0 {
+                let outline: Vec<Pos2> = preview
+                    .footprint(s)
+                    .iter()
+                    .map(|&q| view.to_screen(rect, q))
+                    .collect();
+                painter.add(egui::Shape::closed_line(
+                    outline,
+                    Stroke::new(1.5, pal().selected),
+                ));
+                length_label(&painter, rect, view, a, b);
+            }
+        }
+    }
+
     // The selected drawn module, a module being drawn or dragged.
     if state.show_benchwork {
         let drag = state.module_drag;
@@ -864,7 +1130,7 @@ pub fn show(
         let r = egui::Rect::from_two_pos(view.to_screen(rect, a), view.to_screen(rect, b));
         painter.rect_stroke(r, 0.0, Stroke::new(1.5, pal().selected), egui::StrokeKind::Middle);
     }
-    if !state.draft.is_empty() {
+    if !state.draft.is_empty() && !(state.tool == Tool::Board && !state.board_kind.is_sheet()) {
         let mut pts = to_screen(&state.draft);
         if let Some(p) = response.hover_pos() {
             pts.push(p);
@@ -1255,6 +1521,85 @@ fn on_outline(outline: &[DVec2], p: DVec2, near: f64) -> bool {
     inside
 }
 
+/// The built parts of boards drawn by hand, with their board ids.
+fn bench_parts_by_board(doc: &Document) -> impl Iterator<Item = (u64, &BenchPart)> {
+    doc.benchwork()
+        .parts
+        .iter()
+        .filter_map(|p| p.board.map(|b| (b, p)))
+}
+
+/// A point snapped to the nearest board corner or end within `tol`, else
+/// onto the nearest board edge, else to whole millimetres. `skip`: the
+/// board being moved.
+fn snap_board(
+    w: DVec2,
+    corners: &[(u64, DVec2)],
+    edges: &[(u64, DVec2, DVec2)],
+    skip: Option<u64>,
+    tol: f64,
+) -> DVec2 {
+    let near = |a: &f64, b: &f64| a.total_cmp(b);
+    if let Some(c) = corners
+        .iter()
+        .filter(|(b, _)| Some(*b) != skip)
+        .map(|&(_, c)| (c.distance(w), c))
+        .filter(|(d, _)| *d <= tol)
+        .min_by(|a, b| near(&a.0, &b.0))
+    {
+        return c.1;
+    }
+    if let Some(e) = edges
+        .iter()
+        .filter(|(b, ..)| Some(*b) != skip)
+        .map(|&(_, a, b)| {
+            let ab = b - a;
+            let t = ((w - a).dot(ab) / ab.length_squared().max(1e-9)).clamp(0.0, 1.0);
+            let p = a + ab * t;
+            (p.distance(w), p)
+        })
+        .filter(|(d, _)| *d <= tol)
+        .min_by(|a, b| near(&a.0, &b.0))
+    {
+        return e.1;
+    }
+    w.round()
+}
+
+/// Where a board drawn from `a` towards `w` ends: in 15° steps with Shift,
+/// and as long as typed (when not 0).
+fn board_end(a: DVec2, w: DVec2, steps: bool, length: f64) -> DVec2 {
+    let d = w - a;
+    let mut angle = d.y.atan2(d.x);
+    if steps {
+        let step = 15f64.to_radians();
+        angle = (angle / step).round() * step;
+    }
+    let len = if length > 0.0 {
+        length
+    } else if steps {
+        d.length().round()
+    } else {
+        return w;
+    };
+    a + DVec2::from_angle(angle) * len
+}
+
+/// "464 mm" next to a board being drawn or dragged.
+fn length_label(painter: &egui::Painter, rect: egui::Rect, view: &View, a: DVec2, b: DVec2) {
+    let at = view.to_screen(rect, (a + b) / 2.0) + Vec2::new(0.0, -12.0);
+    let galley = painter.layout_no_wrap(
+        format!("{:.0} mm", a.distance(b)),
+        FontId::proportional(12.0),
+        Color32::WHITE,
+    );
+    let r = Align2::CENTER_BOTTOM
+        .anchor_size(at, galley.size())
+        .expand2(Vec2::new(5.0, 2.0));
+    painter.rect_filled(r, 3.0, pal().selected);
+    painter.galley(r.min + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
+}
+
 /// A coordinate snapped to the nearest edge within `tol`, else to 10 mm.
 fn snap_axis(v: f64, edges: &[f64], tol: f64) -> f64 {
     edges
@@ -1428,6 +1773,43 @@ mod module_snap_tests {
         );
         assert!(!on_outline(&beam, DVec2::new(500.0, 40.0), 8.0));
         assert!(!on_outline(&beam, DVec2::new(1100.0, 9.0), 8.0));
+    }
+
+    #[test]
+    fn board_points_snap_to_corners_then_edges_then_millimetres() {
+        let corners = [(1, DVec2::new(100.0, 0.0)), (2, DVec2::new(500.0, 500.0))];
+        let edges = [(1, DVec2::new(0.0, 0.0), DVec2::new(0.0, 1000.0))];
+        assert_eq!(
+            snap_board(DVec2::new(103.0, 2.0), &corners, &edges, None, 8.0),
+            DVec2::new(100.0, 0.0)
+        );
+        // The board being moved doesn't snap to itself.
+        assert_eq!(
+            snap_board(DVec2::new(103.0, 2.0), &corners, &edges, Some(1), 8.0),
+            DVec2::new(103.0, 2.0)
+        );
+        assert_eq!(
+            snap_board(DVec2::new(5.0, 400.0), &corners, &edges, None, 8.0),
+            DVec2::new(0.0, 400.0)
+        );
+        assert_eq!(
+            snap_board(DVec2::new(250.4, 250.6), &corners, &edges, None, 8.0),
+            DVec2::new(250.0, 251.0)
+        );
+    }
+
+    #[test]
+    fn a_typed_length_and_shift_steps_set_where_a_board_ends() {
+        let a = DVec2::ZERO;
+        assert_eq!(
+            board_end(a, DVec2::new(300.0, 7.0), false, 0.0),
+            DVec2::new(300.0, 7.0)
+        );
+        let b = board_end(a, DVec2::new(300.0, 7.0), true, 0.0);
+        assert!((b - DVec2::new(300.0, 0.0)).length() < 0.2, "{b}");
+        let b = board_end(a, DVec2::new(10.0, 10.5), true, 464.0);
+        let expect = DVec2::from_angle(45f64.to_radians()) * 464.0;
+        assert!((b - expect).length() < 1e-9, "{b}");
     }
 
     #[test]

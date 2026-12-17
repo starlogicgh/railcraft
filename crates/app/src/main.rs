@@ -10,7 +10,9 @@ use eframe::egui::{self, Margin, RichText};
 use icons::Icon;
 use railcraft_core::{LayerId, glam::DVec2, snap::free_connectors};
 use railcraft_core::{PieceGeometry, Pose};
-use railcraft_document::{ConnectionPlan, Document, EndRef, ModuleChanges, ShapeStyle, SharedDocument};
+use railcraft_document::{
+    BoardChanges, ConnectionPlan, Document, EndRef, ModuleChanges, ShapeStyle, SharedDocument,
+};
 use railcraft_mcp::{DEFAULT_PORT, RailCraftServer, serve_http};
 use selection::{Selection, first_open_end};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -257,6 +259,13 @@ impl RailCraftApp {
     /// Delete the selection, then select the end it freed, so pressing
     /// Delete again keeps removing track piece by piece.
     fn delete_selected(&mut self, doc: &mut Document) {
+        if let (Some(module), Some(board)) = (self.sel.module, self.sel.board) {
+            let result = doc.delete_board(module, board);
+            if self.report(result).is_some() {
+                self.sel.clear();
+            }
+            return;
+        }
         if let Some(id) = self.sel.module {
             match self.sel.leg {
                 Some(leg) => {
@@ -425,6 +434,29 @@ impl RailCraftApp {
         }
     }
 
+    /// Select a board built by hand (and show it in Properties).
+    fn select_board(&mut self, doc: &Document, module: u64, board: u64) {
+        let part = doc
+            .benchwork()
+            .parts
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.board == Some(board))
+            .map(|(index, p)| selection::PartRef {
+                index,
+                kind: p.kind,
+                at: selection::centre(&p.outline),
+            });
+        self.sel = Selection {
+            module: Some(module),
+            board: Some(board),
+            part,
+            ..Default::default()
+        };
+        self.canvas.show_benchwork = true;
+        self.dock.show(Pane::Properties);
+    }
+
     fn apply_canvas_event(&mut self, doc: &mut Document, event: CanvasEvent) {
         match event {
             CanvasEvent::SelectPiece { id, at, additive } => {
@@ -497,17 +529,69 @@ impl RailCraftApp {
                             .position(|(i, _)| i == index)
                     })
                     .flatten();
+                // In a module built by hand a leg is a board like any other.
+                let by_hand = bench.modules.get(part.module).is_some_and(|m| m.by_hand);
                 self.sel = Selection {
                     module: drawn,
-                    leg: drawn.and(leg),
+                    leg: if by_hand { None } else { drawn.and(leg) },
                     part: Some(selection::PartRef {
                         index,
                         kind: part.kind,
                         at: selection::centre(&part.outline),
                     }),
+                    board: part.board,
                     ..Default::default()
                 };
                 self.dock.show(Pane::Properties);
+            }
+            CanvasEvent::AddBoard { kind, a, b, outline } => {
+                let at = if outline.is_empty() {
+                    (a + b) / 2.0
+                } else {
+                    outline.iter().copied().sum::<railcraft_core::glam::DVec2>() / outline.len() as f64
+                };
+                let inside = |m: &&railcraft_core::BenchModule| {
+                    let (min, max) = m.rect();
+                    at.cmpge(min).all() && at.cmple(max).all()
+                };
+                let modules: Vec<&railcraft_core::BenchModule> =
+                    doc.layout().modules.iter().filter(inside).collect();
+                let Some(module) = modules.iter().find(|m| m.by_hand).map(|m| m.id) else {
+                    self.message = Some(match modules.first() {
+                        Some(m) => format!(
+                            "{} is generated: select it and click Build by hand, then draw its boards.",
+                            m.name
+                        ),
+                        None => "Boards go in a module built by hand: draw a module (M), then Build by hand in its Properties.".into(),
+                    });
+                    return;
+                };
+                let changes = if outline.is_empty() {
+                    BoardChanges {
+                        x1: Some(a.x),
+                        y1: Some(a.y),
+                        x2: Some(b.x),
+                        y2: Some(b.y),
+                        ..Default::default()
+                    }
+                } else {
+                    BoardChanges {
+                        outline: Some(outline.iter().map(|p| [p.x, p.y]).collect()),
+                        ..Default::default()
+                    }
+                };
+                let result = doc.add_board(module, kind, &changes);
+                if let Some(board) = self.report(result) {
+                    self.select_board(doc, module, board.id);
+                }
+            }
+            CanvasEvent::UpdateBoard {
+                module,
+                board,
+                changes,
+            } => {
+                let result = doc.update_board(module, board, &changes);
+                self.report(result);
             }
             CanvasEvent::SelectModule { id, leg } => {
                 self.sel = Selection::module(id, leg);
@@ -533,8 +617,22 @@ impl RailCraftApp {
                 }
             }
             CanvasEvent::AddShape(geometry) => {
+                let current = self
+                    .layer_sel
+                    .and_then(|id| doc.layout().layer(railcraft_core::LayerId(id)));
+                let generated = current.filter(|l| l.generated.is_some()).map(|l| l.name.clone());
                 let result = doc.add_shape(self.active_drawing, &geometry, &ShapeStyle::default());
                 if let Some(shape) = self.report(result) {
+                    if let Some(name) = generated {
+                        let to = doc
+                            .layout()
+                            .layer(railcraft_core::LayerId(shape.layer))
+                            .map_or("another layer".into(), |l| l.name.clone());
+                        self.message = Some(format!(
+                            "{name} is made from the track and can't hold drawings, so this one went on {to}. \
+                             To draw boards, use the Board tool (B) in a module built by hand."
+                        ));
+                    }
                     self.sel = Selection {
                         shapes: [shape.id].into(),
                         ..Default::default()
@@ -575,6 +673,7 @@ impl RailCraftApp {
                 plain(egui::Key::T),
                 plain(egui::Key::Num3),
                 plain(egui::Key::M),
+                plain(egui::Key::B),
             ]
         });
         let [
@@ -596,6 +695,7 @@ impl RailCraftApp {
             t,
             three_d,
             m,
+            b,
         ] = keys;
         if three_d {
             self.toggle_3d();
@@ -646,6 +746,7 @@ impl RailCraftApp {
             (l, Tool::Polyline),
             (t, Tool::Text),
             (m, Tool::Module),
+            (b, Tool::Board),
         ] {
             if pressed {
                 self.canvas.set_tool(tool);
@@ -900,6 +1001,49 @@ impl RailCraftApp {
                     };
                     ui.label(RichText::new(what).color(theme::text_weak()));
                 }
+                Tool::Board => {
+                    use railcraft_core::BenchPartKind as K;
+                    ui.label(RichText::new(Tool::Board.label()).strong());
+                    let kind = &mut self.canvas.board_kind;
+                    let before = *kind;
+                    egui::ComboBox::from_id_salt("board_kind")
+                        .selected_text(kind.name())
+                        .width(90.0)
+                        .show_ui(ui, |ui| {
+                            for k in [
+                                K::SideBeam,
+                                K::EndBeam,
+                                K::Joist,
+                                K::Leg,
+                                K::Riser,
+                                K::Top,
+                                K::Roadbed,
+                            ] {
+                                ui.selectable_value(kind, k, k.name());
+                            }
+                        });
+                    if *kind != before {
+                        self.canvas.cancel_draft();
+                    }
+                    if !self.canvas.board_kind.is_sheet() && self.canvas.board_kind != K::Leg {
+                        ui.label(RichText::new("length").color(theme::text_weak()));
+                        ui.add(
+                            egui::DragValue::new(&mut self.canvas.board_length)
+                                .suffix(" mm")
+                                .speed(1.0)
+                                .range(0.0..=5000.0)
+                                .custom_formatter(|v, _| {
+                                    if v == 0.0 {
+                                        "free".into()
+                                    } else {
+                                        format!("{v:.0} mm")
+                                    }
+                                }),
+                        )
+                        .on_hover_text("Type a length to draw boards exactly that long; 0: to the pointer");
+                    }
+                    ui.label(RichText::new(Tool::Board.hint()).color(theme::text_weak()));
+                }
                 tool => {
                     ui.label(RichText::new(tool.label()).strong());
                     ui.label(RichText::new(tool.hint()).color(theme::text_weak()));
@@ -935,6 +1079,7 @@ impl RailCraftApp {
                     Tool::Polyline => Icon::Line,
                     Tool::Text => Icon::Text,
                     Tool::Module => Icon::Module,
+                    Tool::Board => Icon::Board,
                 };
                 if icons::button(ui, icon, self.canvas.tool == tool, 30.0, tool.label()).clicked() {
                     self.canvas.set_tool(tool);

@@ -111,6 +111,104 @@ pub struct BenchModule {
     /// Leg centres, from `min`; `None`: spread automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legs: Option<Vec<DVec2>>,
+    /// Built board by board: `boards` are its frame, legs, top, roadbed and
+    /// risers, and none are generated (the trackbed still is).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_hand: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boards: Vec<HandBoard>,
+}
+
+/// One board of a module built by hand.
+///
+/// Timber (beams, joists, legs, risers) is a centre line in plan from `a`
+/// to `b` with a width `w` across it. A beam or joist lies along the line
+/// and is `d` deep; a leg or riser stands up, its footprint the line by `w`,
+/// as high as from `bottom` to `top`. A sheet (top, roadbed) is its
+/// `outline`, `d` thick.
+///
+/// Sizes and heights left `None` follow the module and the settings, so
+/// they move when those change: see [`HandBoard::top_default`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HandBoard {
+    pub id: u64,
+    pub kind: BenchPartKind,
+    #[serde(default)]
+    pub a: DVec2,
+    #[serde(default)]
+    pub b: DVec2,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline: Vec<DVec2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Vec<DVec2>>,
+    /// Width across the line, in plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w: Option<f64>,
+    /// Depth of a beam or joist, thickness of a sheet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d: Option<f64>,
+    /// Heights above the floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<f64>,
+}
+
+impl HandBoard {
+    /// A timber board along a line, everything else following the module.
+    pub fn timber(kind: BenchPartKind, a: DVec2, b: DVec2) -> Self {
+        Self {
+            id: 0,
+            kind,
+            a,
+            b,
+            outline: Vec::new(),
+            holes: Vec::new(),
+            w: None,
+            d: None,
+            top: None,
+            bottom: None,
+        }
+    }
+
+    /// A sheet (top or roadbed) with this outline.
+    pub fn sheet(kind: BenchPartKind, outline: Vec<DVec2>) -> Self {
+        Self {
+            outline,
+            ..Self::timber(kind, DVec2::ZERO, DVec2::ZERO)
+        }
+    }
+
+    pub fn is_upright(&self) -> bool {
+        matches!(self.kind, BenchPartKind::Leg | BenchPartKind::Riser)
+    }
+
+    /// Width across its line: set, or from the settings.
+    pub fn width(&self, s: &BenchworkSettings) -> f64 {
+        self.w.unwrap_or(match self.kind {
+            BenchPartKind::Leg => s.leg_size,
+            _ => s.timber_thickness,
+        })
+    }
+
+    /// Depth (beam, joist) or thickness (sheet): set, or from the settings.
+    pub fn depth(&self, s: &BenchworkSettings) -> f64 {
+        self.d.unwrap_or(if self.kind.is_sheet() {
+            s.sheet_thickness
+        } else {
+            s.timber_depth
+        })
+    }
+
+    /// Its footprint in plan.
+    pub fn footprint(&self, s: &BenchworkSettings) -> Vec<DVec2> {
+        if self.kind.is_sheet() {
+            return self.outline.clone();
+        }
+        let dir = (self.b - self.a).try_normalize().unwrap_or(DVec2::X);
+        let h = dir.perp() * (self.width(s) / 2.0);
+        vec![self.a - h, self.b - h, self.b + h, self.a + h]
+    }
 }
 
 impl BenchModule {
@@ -293,6 +391,8 @@ pub struct BenchPart {
     /// boards that follow the track up a ramp. Empty: flat at `z_top`.
     pub outline_top: Vec<f64>,
     pub holes_top: Vec<Vec<f64>>,
+    /// The board drawn by hand it is ([`HandBoard::id`]); `None`: generated.
+    pub board: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -307,6 +407,8 @@ pub struct Module {
     pub top_height: f64,
     /// Leg centres placed by hand; `None`: spread automatically.
     pub legs: Option<Vec<DVec2>>,
+    /// Built board by board (see [`BenchModule::by_hand`]).
+    pub by_hand: bool,
 }
 
 impl Module {
@@ -315,7 +417,7 @@ impl Module {
     }
 
     /// Top of the frame.
-    fn frame_top(&self, s: &BenchworkSettings) -> f64 {
+    pub fn frame_top(&self, s: &BenchworkSettings) -> f64 {
         match self.style {
             BenchStyle::Table => self.top_height - s.sheet_thickness,
             BenchStyle::OpenGrid => self.top_height - s.grid_drop,
@@ -358,7 +460,7 @@ impl Benchwork {
                 *cork.entry(p.width.round() as i64).or_default() += p.length;
                 continue;
             }
-            let material = material(p.kind, settings);
+            let material = material(p, settings);
             let key = (
                 p.kind.is_sheet(),
                 material,
@@ -381,7 +483,7 @@ impl Benchwork {
         // Cork comes in strips: one line per strip width, the total length.
         out.extend(cork.into_iter().rev().map(|(w, length)| CutLine {
             kind: BenchPartKind::Trackbed,
-            material: material(BenchPartKind::Trackbed, settings),
+            material: format!("{} mm cork", fmt_mm(settings.trackbed_thickness)),
             length: length.round(),
             width: w as f64,
             count: 1,
@@ -403,7 +505,7 @@ impl Benchwork {
             } else {
                 p.length
             };
-            *totals.entry(material(p.kind, settings)).or_default() += run;
+            *totals.entry(material(p, settings)).or_default() += run;
         }
         totals.into_iter().collect()
     }
@@ -418,16 +520,16 @@ impl Benchwork {
     }
 }
 
-fn material(kind: BenchPartKind, s: &BenchworkSettings) -> String {
-    match kind {
-        BenchPartKind::Top | BenchPartKind::Roadbed => format!("{} mm plywood", fmt_mm(s.sheet_thickness)),
-        BenchPartKind::Leg => format!("{0} × {0} timber", fmt_mm(s.leg_size)),
-        BenchPartKind::Trackbed => format!("{} mm cork", fmt_mm(s.trackbed_thickness)),
-        _ => format!(
-            "{} × {} timber",
-            fmt_mm(s.timber_thickness),
-            fmt_mm(s.timber_depth)
-        ),
+/// What a board is cut from, from its own sizes (a board built by hand can
+/// have its own section).
+fn material(p: &BenchPart, s: &BenchworkSettings) -> String {
+    match p.kind {
+        BenchPartKind::Top | BenchPartKind::Roadbed => format!("{} mm plywood", fmt_mm(p.thickness)),
+        BenchPartKind::Leg => format!("{} × {} timber", fmt_mm(p.thickness), fmt_mm(p.width)),
+        BenchPartKind::Trackbed => format!("{} mm cork", fmt_mm(p.thickness)),
+        // A riser is cut from a board as wide as the timber is deep.
+        BenchPartKind::Riser => format!("{} × {} timber", fmt_mm(p.thickness), fmt_mm(s.timber_depth)),
+        _ => format!("{} × {} timber", fmt_mm(p.thickness), fmt_mm(p.width)),
     }
 }
 
@@ -608,6 +710,7 @@ pub fn generate(
             style: d.style.unwrap_or(s.style),
             top_height: d.top_height.unwrap_or(s.top_height),
             legs: d.legs.as_ref().map(|l| l.iter().map(|p| min + *p).collect()),
+            by_hand: d.by_hand,
         });
     }
     if lines.is_empty() && out.modules.is_empty() {
@@ -649,6 +752,7 @@ pub fn generate(
                 style: s.style,
                 top_height: s.top_height,
                 legs: None,
+                by_hand: false,
             });
         }
     }
@@ -661,6 +765,21 @@ pub fn generate(
     let mut supports: Vec<(DVec2, DVec2)> = Vec::new();
     let mut parts = Vec::new();
     for (m, module) in out.modules.iter().enumerate() {
+        if module.by_hand {
+            let boards = module
+                .drawn
+                .and_then(|id| layout.module(id))
+                .map_or(&[][..], |d| &d.boards[..]);
+            let own = hand_parts(m, module, boards, &lines, s, &mut out.warnings);
+            // Its legs count for the neighbours' (no doubled legs at a joint).
+            legs.extend(
+                own.iter()
+                    .filter(|p| p.kind == BenchPartKind::Leg)
+                    .map(|p| p.outline.iter().copied().sum::<DVec2>() / p.outline.len() as f64),
+            );
+            parts.extend(own);
+            continue;
+        }
         let mut own = Vec::new();
         frame(&mut parts, &mut legs, &mut own, m, module, s);
         if module.style == BenchStyle::OpenGrid {
@@ -682,6 +801,7 @@ pub fn generate(
                 pieces: Vec::new(),
                 outline_top: Vec::new(),
                 holes_top: Vec::new(),
+                board: None,
             });
         }
     }
@@ -691,6 +811,9 @@ pub fn generate(
     // all of it.
     let off_table = |l: &Line, top: f64| l.points.iter().any(|&(_, h)| (z0 + h - top).abs() > 0.5);
     for (m, module) in out.modules.iter().enumerate() {
+        if module.by_hand {
+            continue;
+        }
         let carried: Vec<&Line> = lines
             .iter()
             .filter(|l| {
@@ -751,6 +874,7 @@ pub fn generate(
                     pieces,
                     outline_top: Vec::new(),
                     holes_top: Vec::new(),
+                    board: None,
                 });
             }
         }
@@ -808,6 +932,7 @@ pub fn generate(
                     pieces,
                     outline_top: Vec::new(),
                     holes_top: Vec::new(),
+                    board: None,
                 });
             }
         }
@@ -823,6 +948,9 @@ pub fn generate(
             BenchPartKind::Trackbed => tb,
             _ => continue,
         };
+        if !p.outline_top.is_empty() {
+            continue; // its height was set by hand
+        }
         if p.z_top - lift - (p.z_bottom + p.thickness) < 0.5 && p.kind == BenchPartKind::Roadbed {
             continue; // level
         }
@@ -859,12 +987,14 @@ pub fn generate(
         .collect();
     let risers: Vec<Riser> = grid_risers(&supported, &supports, s)
         .into_iter()
-        .filter(|r| module_at(r.at).is_some_and(|m| out.modules[m].style == BenchStyle::OpenGrid))
-        .chain(
-            table_risers(&on_table_off_top, s)
-                .into_iter()
-                .filter(|r| module_at(r.at).is_some_and(|m| out.modules[m].style == BenchStyle::Table)),
-        )
+        .filter(|r| {
+            module_at(r.at)
+                .is_some_and(|m| out.modules[m].style == BenchStyle::OpenGrid && !out.modules[m].by_hand)
+        })
+        .chain(table_risers(&on_table_off_top, s).into_iter().filter(|r| {
+            module_at(r.at)
+                .is_some_and(|m| out.modules[m].style == BenchStyle::Table && !out.modules[m].by_hand)
+        }))
         .collect();
     let mut riser_parts = Vec::new();
     for r in &risers {
@@ -912,12 +1042,18 @@ pub fn generate(
             pieces: r.pieces.clone(),
             outline_top: Vec::new(),
             holes_top: Vec::new(),
+            board: None,
         });
     }
     out.parts.extend(riser_parts);
 
-    // Roadbed with nothing under it.
-    let riser_points: Vec<DVec2> = risers.iter().map(|r| r.at).collect();
+    // Roadbed with nothing under it (risers generated or built by hand).
+    let riser_points: Vec<DVec2> = out
+        .parts
+        .iter()
+        .filter(|p| p.kind == BenchPartKind::Riser)
+        .map(|p| p.outline.iter().copied().sum::<DVec2>() / p.outline.len() as f64)
+        .collect();
     for p in out.parts.iter().filter(|p| p.kind == BenchPartKind::Roadbed) {
         let poly = Polygon::new(
             LineString::from(p.outline.iter().map(|v| (v.x, v.y)).collect::<Vec<_>>()),
@@ -1003,6 +1139,40 @@ pub fn generate(
             }
         }
     }
+    // Track in a module built by hand with no top or roadbed under it.
+    let mut bare: Vec<PieceId> = Vec::new();
+    for l in lines.iter().filter(|l| l.supported) {
+        let uncarried = l.points.iter().find(|&&(p, h)| {
+            let Some(m) = module_at(p) else {
+                return false;
+            };
+            out.modules[m].by_hand
+                && !out.parts.iter().any(|q| {
+                    q.module == m
+                        && match q.kind {
+                            BenchPartKind::Top => {
+                                (z0 + h - q.z_top).abs() <= 0.5 && inside(&q.outline, &q.holes, p)
+                            }
+                            BenchPartKind::Roadbed => inside(&q.outline, &q.holes, p),
+                            _ => false,
+                        }
+                })
+        });
+        if let Some(&(p, _)) = uncarried
+            && !bare.contains(&l.piece)
+        {
+            bare.push(l.piece);
+            let name = &out.modules[module_at(p).expect("found")].name;
+            out.warnings.push(BenchWarning {
+                message: format!(
+                    "piece {} in {name} has nothing under it: draw a top or roadbed there",
+                    l.piece.0
+                ),
+                at: p,
+                pieces: vec![l.piece],
+            });
+        }
+    }
     // Track with no module under it (when the rest isn't filled in).
     let mut off: Vec<PieceId> = Vec::new();
     for l in lines.iter().filter(|l| l.supported) {
@@ -1021,6 +1191,238 @@ pub fn generate(
         }
     }
     out
+}
+
+/// The boards of a module built by hand as parts, sizes and heights left
+/// open filled in from the module and the settings.
+fn hand_parts(
+    m: usize,
+    module: &Module,
+    boards: &[HandBoard],
+    lines: &[Line],
+    s: &BenchworkSettings,
+    warnings: &mut Vec<BenchWarning>,
+) -> Vec<BenchPart> {
+    let z0 = s.top_height;
+    let frame_top = module.frame_top(s);
+    let mut parts = Vec::new();
+    let mut warn = |message: String, at: DVec2| {
+        warnings.push(BenchWarning {
+            message,
+            at,
+            pieces: Vec::new(),
+        })
+    };
+    for board in boards {
+        let outline = board.footprint(s);
+        if board.kind == BenchPartKind::Trackbed || outline.len() < 3 {
+            continue;
+        }
+        let centre = outline.iter().copied().sum::<DVec2>() / outline.len() as f64;
+        let kind = board.kind.name().to_lowercase();
+        if outline
+            .iter()
+            .any(|p| p.cmplt(module.min - 1.0).any() || p.cmpgt(module.max + 1.0).any())
+        {
+            warn(
+                format!("a {kind} of {} is outside the module", module.name),
+                centre,
+            );
+        }
+        let (w, d) = (board.width(s), board.depth(s));
+        let span = board.a.distance(board.b);
+        let mut part = BenchPart {
+            kind: board.kind,
+            module: m,
+            outline: outline.clone(),
+            holes: board.holes.clone(),
+            z_bottom: 0.0,
+            z_top: 0.0,
+            length: span,
+            width: d,
+            thickness: w,
+            pieces: Vec::new(),
+            outline_top: Vec::new(),
+            holes_top: Vec::new(),
+            board: Some(board.id),
+        };
+        match board.kind {
+            BenchPartKind::Top | BenchPartKind::Roadbed => {
+                let (lo, hi) = outline
+                    .iter()
+                    .fold((DVec2::MAX, DVec2::MIN), |(a, b), &p| (a.min(p), b.max(p)));
+                let size = hi - lo;
+                part.length = size.x.max(size.y);
+                part.width = size.x.min(size.y);
+                part.thickness = d;
+                // The track it carries.
+                let (mut tlo, mut thi) = (f64::MAX, f64::MIN);
+                for l in lines.iter().filter(|l| l.supported) {
+                    for &(p, h) in &l.points {
+                        if inside(&outline, &board.holes, p) {
+                            tlo = tlo.min(h);
+                            thi = thi.max(h);
+                            if !part.pieces.contains(&l.piece) {
+                                part.pieces.push(l.piece);
+                            }
+                        }
+                    }
+                }
+                let top = match (board.top, board.kind) {
+                    (Some(t), _) => Some(t),
+                    (None, BenchPartKind::Top) => Some(module.top_height),
+                    (None, _) if part.pieces.is_empty() => {
+                        warn(
+                            format!(
+                                "a roadbed board in {} carries no track: set its height",
+                                module.name
+                            ),
+                            centre,
+                        );
+                        Some(module.top_height)
+                    }
+                    (None, _) => None,
+                };
+                match top {
+                    Some(t) => {
+                        part.z_top = t;
+                        part.z_bottom = board.bottom.unwrap_or(t - d);
+                        if board.kind == BenchPartKind::Roadbed {
+                            // Flat where it was put: not following the track.
+                            part.outline_top = vec![t; outline.len()];
+                            part.holes_top = board.holes.iter().map(|h| vec![t; h.len()]).collect();
+                        }
+                    }
+                    None => {
+                        part.z_bottom = z0 + tlo - d;
+                        part.z_top = z0 + thi;
+                    }
+                }
+            }
+            BenchPartKind::Leg | BenchPartKind::Riser => {
+                let base = if board.kind == BenchPartKind::Leg {
+                    0.0
+                } else if module.style == BenchStyle::OpenGrid {
+                    frame_top
+                } else {
+                    module.top_height
+                };
+                part.z_bottom = board.bottom.unwrap_or(base);
+                part.z_top = match board.top {
+                    Some(t) => t,
+                    None if board.kind == BenchPartKind::Leg => frame_top,
+                    None => {
+                        // Up to the roadbed under the track above it.
+                        let near: Vec<&Line> = lines
+                            .iter()
+                            .filter(|l| l.supported && distance_to(l, centre) <= span / 2.0 + 30.0)
+                            .collect();
+                        part.pieces = near.iter().map(|l| l.piece).collect();
+                        part.pieces.dedup();
+                        if near.is_empty() {
+                            warn(
+                                format!("a riser in {} has no track above it: set its height", module.name),
+                                centre,
+                            );
+                            part.z_bottom + s.min_riser.max(20.0)
+                        } else {
+                            z0 + height_at(&near, centre) - s.sheet_thickness
+                        }
+                    }
+                };
+                part.length = part.z_top - part.z_bottom;
+                part.width = span;
+                if part.length < 1.0 {
+                    warn(format!("a {kind} in {} has no height", module.name), centre);
+                    continue;
+                }
+            }
+            _ => {
+                // Beam or joist lying in the frame.
+                part.z_top = board.top.unwrap_or(frame_top);
+                part.z_bottom = board.bottom.unwrap_or(part.z_top - d);
+            }
+        }
+        parts.push(part);
+    }
+    parts
+}
+
+/// Boards to build module `m` by hand from: a copy of what was generated
+/// for it, so nothing changes until you change something. Sizes that are
+/// the settings' and heights that follow the module or the track are left
+/// open, so they keep following.
+pub fn boards_from(bench: &Benchwork, m: usize, s: &BenchworkSettings) -> Vec<HandBoard> {
+    let differs = |v: f64, default: f64| ((v - default).abs() > 0.01).then_some(v);
+    bench
+        .parts
+        .iter()
+        .filter(|p| p.module == m && p.kind != BenchPartKind::Trackbed)
+        .map(|p| {
+            if p.kind.is_sheet() {
+                return HandBoard {
+                    holes: p.holes.clone(),
+                    d: differs(p.thickness, s.sheet_thickness),
+                    ..HandBoard::sheet(p.kind, p.outline.clone())
+                };
+            }
+            // A rectangle: its centre line runs between the middles of the
+            // short sides.
+            let o = &p.outline;
+            let mid = |i: usize, j: usize| (o[i] + o[j]) / 2.0;
+            let (a, b, w) = if o[0].distance(o[1]) >= o[1].distance(o[2]) {
+                (mid(0, 3), mid(1, 2), o[1].distance(o[2]))
+            } else {
+                (mid(0, 1), mid(3, 2), o[0].distance(o[1]))
+            };
+            let mut board = HandBoard::timber(p.kind, a, b);
+            board.w = differs(w, board.width(s));
+            if !board.is_upright() {
+                board.d = differs(p.z_top - p.z_bottom, s.timber_depth);
+            }
+            board
+        })
+        .collect()
+}
+
+/// Whether `p` lies inside an outline and not in one of its holes.
+fn inside(outline: &[DVec2], holes: &[Vec<DVec2>], p: DVec2) -> bool {
+    let ls = |r: &[DVec2]| LineString::from(r.iter().map(|v| (v.x, v.y)).collect::<Vec<_>>());
+    Polygon::new(ls(outline), holes.iter().map(|h| ls(h)).collect()).contains(&Point::new(p.x, p.y))
+}
+
+/// How far `at` is from a stretch of track.
+fn distance_to(l: &Line, at: DVec2) -> f64 {
+    l.points
+        .windows(2)
+        .map(|w| {
+            let (a, b) = (w[0].0, w[1].0);
+            let ab = b - a;
+            let t = ((at - a).dot(ab) / ab.length_squared().max(1e-9)).clamp(0.0, 1.0);
+            (a + ab * t).distance(at)
+        })
+        .fold(f64::MAX, f64::min)
+}
+
+/// Track height at `at`, along the nearest stretch of track.
+fn height_at(lines: &[&Line], at: DVec2) -> f64 {
+    let mut best = (f64::MAX, 0.0);
+    for l in lines {
+        for w in l.points.windows(2) {
+            let ((a, ha), (b, hb)) = (w[0], w[1]);
+            let ab = b - a;
+            let t = ((at - a).dot(ab) / ab.length_squared().max(1e-9)).clamp(0.0, 1.0);
+            let d = (a + ab * t).distance(at);
+            if d < best.0 {
+                best = (d, ha + (hb - ha) * t);
+            }
+        }
+    }
+    if best.0 == f64::MAX {
+        height_near(lines, at)
+    } else {
+        best.1
+    }
 }
 
 /// Modules for the track footprint `area`: as few as fit within the
@@ -1208,6 +1610,7 @@ fn frame(
         pieces: Vec::new(),
         outline_top: Vec::new(),
         holes_top: Vec::new(),
+        board: None,
     };
     parts.push(board(BenchPartKind::SideBeam, 0.0, length, 0.0, fw, length));
     parts.push(board(
@@ -1287,6 +1690,7 @@ fn frame(
                 pieces: Vec::new(),
                 outline_top: Vec::new(),
                 holes_top: Vec::new(),
+                board: None,
             });
         }
     }
@@ -1436,6 +1840,177 @@ mod tests {
         layout.add_module("Left", DVec2::new(-100.0, -150.0), DVec2::new(1000.0, 150.0));
         layout.add_module("Right", DVec2::new(2000.0, 150.0), DVec2::new(1000.0, -150.0));
         layout
+    }
+
+    /// Turn drawn module `i` into one built by hand from what was generated.
+    fn by_hand(layout: &mut Layout, i: usize, s: &BenchworkSettings) {
+        let boards = boards_from(&build(layout, s), i, s);
+        let m = &mut layout.modules[i];
+        m.by_hand = true;
+        m.boards = boards;
+    }
+
+    fn part_list(b: &Benchwork, s: &BenchworkSettings) -> Vec<String> {
+        b.cut_list(s)
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} {} {:.0}x{:.0} {}",
+                    c.count,
+                    c.material,
+                    c.length,
+                    c.width,
+                    c.kind.name()
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_module_built_by_hand_starts_as_it_was_generated() {
+        // Right is lowered so it has a top, frame, legs, roadbed and risers.
+        let mut layout = on_two_drawn_modules();
+        let s = BenchworkSettings::default();
+        layout.modules[1].top_height = Some(s.top_height - 100.0);
+        let before = build(&layout, &s);
+        by_hand(&mut layout, 0, &s);
+        by_hand(&mut layout, 1, &s);
+        let kinds: Vec<BenchPartKind> = layout.modules[1].boards.iter().map(|b| b.kind).collect();
+        for k in [
+            BenchPartKind::Top,
+            BenchPartKind::SideBeam,
+            BenchPartKind::Joist,
+            BenchPartKind::Leg,
+            BenchPartKind::Roadbed,
+            BenchPartKind::Riser,
+        ] {
+            assert!(kinds.contains(&k), "{k:?} copied");
+        }
+        assert!(
+            !kinds.contains(&BenchPartKind::Trackbed),
+            "the cork stays generated"
+        );
+        let after = build(&layout, &s);
+        assert_eq!(part_list(&after, &s), part_list(&before, &s));
+        assert_eq!(after.warnings, before.warnings);
+        // Same boards at the same heights (in another order).
+        let sorted = |b: &Benchwork| {
+            let mut parts = b.parts.clone();
+            let key = |p: &BenchPart| {
+                let c = p.outline.iter().copied().sum::<DVec2>() / p.outline.len() as f64;
+                (p.kind, (c.x * 10.0).round() as i64, (c.y * 10.0).round() as i64)
+            };
+            parts.sort_by_key(key);
+            parts
+        };
+        assert_eq!(after.parts.len(), before.parts.len());
+        for (a, b) in sorted(&after).iter().zip(&sorted(&before)) {
+            assert!(
+                (a.z_top - b.z_top).abs() < 0.5,
+                "{:?} {} {}",
+                a.kind,
+                a.z_top,
+                b.z_top
+            );
+            assert!((a.z_bottom - b.z_bottom).abs() < 0.5, "{:?}", a.kind);
+        }
+        // Sizes that are the settings' stay open, so they keep following.
+        let beam = layout.modules[0]
+            .boards
+            .iter()
+            .find(|b| b.kind == BenchPartKind::SideBeam)
+            .unwrap();
+        assert_eq!((beam.w, beam.d, beam.top), (None, None, None));
+    }
+
+    #[test]
+    fn hand_board_heights_follow_the_module_until_set() {
+        let mut layout = on_two_drawn_modules();
+        let s = BenchworkSettings::default();
+        by_hand(&mut layout, 0, &s);
+        let joist = |b: &Benchwork| {
+            b.parts
+                .iter()
+                .find(|p| p.kind == BenchPartKind::Joist && p.module == 0)
+                .unwrap()
+                .clone()
+        };
+        let frame_top = s.top_height - s.sheet_thickness;
+        assert!((joist(&build(&layout, &s)).z_top - frame_top).abs() < 0.5);
+        // Lower the module: the joist goes with it.
+        layout.modules[0].top_height = Some(s.top_height - 30.0);
+        assert!((joist(&build(&layout, &s)).z_top - (frame_top - 30.0)).abs() < 0.5);
+        // Set by hand: it stays, and its own section shows in the cut list.
+        let i = layout.modules[0]
+            .boards
+            .iter()
+            .position(|b| b.kind == BenchPartKind::Joist)
+            .unwrap();
+        layout.modules[0].boards[i].top = Some(900.0);
+        layout.modules[0].boards[i].d = Some(45.0);
+        layout.modules[0].boards[i].w = Some(22.0);
+        let b = build(&layout, &s);
+        let j = joist(&b);
+        assert_eq!(
+            (j.z_top, j.z_bottom, j.thickness, j.width),
+            (900.0, 855.0, 22.0, 45.0)
+        );
+        assert!(
+            b.cut_list(&s).iter().any(|c| c.material == "22 × 45 timber"),
+            "{:?}",
+            part_list(&b, &s)
+        );
+    }
+
+    #[test]
+    fn a_hand_built_module_flags_what_it_does_not_carry() {
+        let mut layout = on_two_drawn_modules();
+        let s = BenchworkSettings::default();
+        layout.modules[1].top_height = Some(s.top_height - 100.0);
+        by_hand(&mut layout, 1, &s);
+        // Take its roadbed away: the track has nothing under it.
+        layout.modules[1]
+            .boards
+            .retain(|b| b.kind != BenchPartKind::Roadbed);
+        let b = build(&layout, &s);
+        assert!(
+            b.warnings
+                .iter()
+                .any(|w| w.message.contains("in Right has nothing under it")),
+            "{:?}",
+            b.warnings
+        );
+        // A riser out in the open, and a board off the module.
+        let m = &mut layout.modules[1];
+        m.boards.push(HandBoard::timber(
+            BenchPartKind::Riser,
+            DVec2::new(1500.0, 100.0),
+            DVec2::new(1560.0, 100.0),
+        ));
+        m.boards.push(HandBoard::timber(
+            BenchPartKind::Joist,
+            DVec2::new(1800.0, -150.0),
+            DVec2::new(1800.0, 400.0),
+        ));
+        let b = build(&layout, &s);
+        let has = |text: &str| b.warnings.iter().any(|w| w.message.contains(text));
+        assert!(has("a riser in Right has no track above it"), "{:?}", b.warnings);
+        assert!(has("a joist of Right is outside the module"), "{:?}", b.warnings);
+        // A riser under the track follows it up.
+        let m = &mut layout.modules[1];
+        m.boards.push(HandBoard::timber(
+            BenchPartKind::Riser,
+            DVec2::new(1400.0, -35.0),
+            DVec2::new(1400.0, 35.0),
+        ));
+        let b = build(&layout, &s);
+        let r = b.parts.iter().rfind(|p| p.kind == BenchPartKind::Riser).unwrap();
+        assert!(
+            (r.z_top - (s.top_height - s.sheet_thickness)).abs() < 0.5,
+            "{}",
+            r.z_top
+        );
+        assert!((r.z_bottom - (s.top_height - 100.0)).abs() < 0.5);
     }
 
     fn count_in(b: &Benchwork, kind: BenchPartKind, module: usize) -> usize {

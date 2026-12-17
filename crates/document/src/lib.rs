@@ -7,7 +7,7 @@
 
 mod views;
 
-pub use railcraft_core::TrackSupport;
+pub use railcraft_core::{BenchPartKind, TrackSupport};
 pub use views::*;
 
 use railcraft_catalog::{CatalogPiece, Category, TrackSystem, builtin_systems};
@@ -51,6 +51,10 @@ pub enum OpError {
     UnknownLeg { module: u64, leg: usize, count: usize },
     #[error("invalid module: {0}")]
     InvalidModule(String),
+    #[error("module {module} has no board {board}; get_benchwork lists its boards")]
+    UnknownBoard { module: u64, board: u64 },
+    #[error("invalid board: {0}")]
+    InvalidBoard(String),
     #[error("piece {piece} has no connector {connector} (it has {count})")]
     UnknownConnector {
         piece: u64,
@@ -866,6 +870,7 @@ impl Document {
                         width: round(p.width),
                         thickness: round(p.thickness),
                         pieces: p.pieces.iter().map(|id| id.0).collect(),
+                        board: p.board,
                     })
                     .collect()
             }),
@@ -931,6 +936,46 @@ impl Document {
                 })
                 .collect(),
             legs_by_hand: module.legs.is_some(),
+            by_hand: module.by_hand,
+            boards: drawn.map_or(Vec::new(), |d| {
+                d.boards.iter().map(|b| self.board_view_of(b)).collect()
+            }),
+        }
+    }
+
+    /// A board as built: the part it became, or (not built) as drawn.
+    fn board_view_of(&self, b: &benchwork::HandBoard) -> BoardView {
+        let s = &self.layout.benchwork;
+        let part = self.bench.parts.iter().find(|p| p.board == Some(b.id));
+        let outline = part.map_or_else(|| b.footprint(s), |p| p.outline.clone());
+        let mut set = Vec::new();
+        for (v, f) in [
+            (b.w, BoardField::Width),
+            (b.d, BoardField::Depth),
+            (b.top, BoardField::Top),
+            (b.bottom, BoardField::Bottom),
+        ] {
+            if v.is_some() {
+                set.push(f);
+            }
+        }
+        let dir = b.b - b.a;
+        BoardView {
+            id: b.id,
+            kind: b.kind,
+            layer: b.kind.layer(),
+            x1: round(b.a.x),
+            y1: round(b.a.y),
+            x2: round(b.b.x),
+            y2: round(b.b.y),
+            length: round(dir.length()),
+            angle: (dir.y.atan2(dir.x) * 1e6).round() / 1e6,
+            outline: outline.iter().map(|v| [round(v.x), round(v.y)]).collect(),
+            width: round(b.width(s)),
+            depth: round(b.depth(s)),
+            z_bottom: round(part.map_or(b.bottom.unwrap_or(0.0), |p| p.z_bottom)),
+            z_top: round(part.map_or(b.top.unwrap_or(0.0), |p| p.z_top)),
+            set,
         }
     }
 
@@ -961,6 +1006,8 @@ impl Document {
                         .map(|p| [round(min.x + p.x), round(min.y + p.y)])
                         .collect(),
                     legs_by_hand: d.legs.is_some(),
+                    by_hand: d.by_hand,
+                    boards: d.boards.iter().map(|b| self.board_view_of(b)).collect(),
                 })
             }
         }
@@ -1067,6 +1114,17 @@ impl Document {
         if let Some(legs) = &mut m.legs {
             for l in legs.iter_mut() {
                 *l = *l + min - new_min;
+            }
+        }
+        // Moved (not resized): a module built by hand takes its boards along.
+        let shift = new_min - min;
+        if (new_max - new_min - (max - min)).abs().max_element() < 1e-6 && shift != DVec2::ZERO {
+            for b in &mut m.boards {
+                b.a += shift;
+                b.b += shift;
+                for p in b.outline.iter_mut().chain(b.holes.iter_mut().flatten()) {
+                    *p += shift;
+                }
             }
         }
         (m.min, m.max) = (new_min, new_max);
@@ -1181,6 +1239,128 @@ impl Document {
         }
         legs.remove(leg);
         self.set_legs(module, legs)
+    }
+
+    /// Build a module board by board: its boards start as a copy of what
+    /// was generated for it, which can then be moved, changed, added to and
+    /// deleted. Nothing is generated for it any more except the trackbed.
+    pub fn build_by_hand(&mut self, id: u64) -> Result<ModuleView, OpError> {
+        let d = self.layout.module(id).ok_or(OpError::UnknownModule(id))?;
+        if d.by_hand {
+            return Err(OpError::InvalidModule(format!(
+                "{} is already built by hand",
+                d.name
+            )));
+        }
+        let Some(m) = self.bench.modules.iter().position(|m| m.drawn == Some(id)) else {
+            return Err(OpError::InvalidModule(
+                "the benchwork is off: switch it on with set_benchwork first".into(),
+            ));
+        };
+        let boards = benchwork::boards_from(&self.bench, m, &self.layout.benchwork);
+        self.layout.module_mut(id).expect("checked").by_hand = true;
+        for b in boards {
+            self.layout.add_board(id, b);
+        }
+        self.changed();
+        self.module_view(id)
+    }
+
+    /// Generate a module built by hand again: its boards are thrown away.
+    pub fn generate_again(&mut self, id: u64) -> Result<ModuleView, OpError> {
+        let m = self.layout.module_mut(id).ok_or(OpError::UnknownModule(id))?;
+        m.by_hand = false;
+        m.boards.clear();
+        self.changed();
+        self.module_view(id)
+    }
+
+    /// A board of a module built by hand.
+    pub fn board_view(&self, module: u64, board: u64) -> Result<BoardView, OpError> {
+        let d = self.layout.module(module).ok_or(OpError::UnknownModule(module))?;
+        let b = d
+            .boards
+            .iter()
+            .find(|b| b.id == board)
+            .ok_or(OpError::UnknownBoard { module, board })?;
+        Ok(self.board_view_of(b))
+    }
+
+    /// Add a board to a module built by hand. Timber needs its centre line
+    /// (x1, y1 to x2, y2, or x1, y1 with length and angle); a sheet needs
+    /// its outline. Sizes and heights left out follow the module.
+    pub fn add_board(
+        &mut self,
+        module: u64,
+        kind: benchwork::BenchPartKind,
+        c: &BoardChanges,
+    ) -> Result<BoardView, OpError> {
+        use railcraft_core::glam::DVec2;
+        let d = self.layout.module(module).ok_or(OpError::UnknownModule(module))?;
+        if !d.by_hand {
+            return Err(OpError::InvalidBoard(format!(
+                "{} is generated: build_by_hand first to draw its boards",
+                d.name
+            )));
+        }
+        let mut board = if kind.is_sheet() {
+            if c.outline.is_none() {
+                return Err(OpError::InvalidBoard(format!(
+                    "a {} needs an outline",
+                    kind.name().to_lowercase()
+                )));
+            }
+            benchwork::HandBoard::sheet(kind, Vec::new())
+        } else {
+            let (Some(x1), Some(y1)) = (c.x1, c.y1) else {
+                return Err(OpError::InvalidBoard(
+                    "timber needs x1 and y1, where its line starts".into(),
+                ));
+            };
+            if (c.x2.is_none() || c.y2.is_none()) && c.length.is_none() {
+                return Err(OpError::InvalidBoard(
+                    "timber needs where its line ends: x2 and y2, or a length (and angle)".into(),
+                ));
+            }
+            let a = DVec2::new(x1, y1);
+            benchwork::HandBoard::timber(kind, a, a + DVec2::X)
+        };
+        board.kind = kind;
+        apply_board(&mut board, c)?;
+        let id = self.layout.add_board(module, board).expect("checked");
+        self.changed();
+        self.board_view(module, id)
+    }
+
+    /// Change a board of a module built by hand.
+    pub fn update_board(&mut self, module: u64, board: u64, c: &BoardChanges) -> Result<BoardView, OpError> {
+        let d = self.layout.module(module).ok_or(OpError::UnknownModule(module))?;
+        let mut b = d
+            .boards
+            .iter()
+            .find(|b| b.id == board)
+            .ok_or(OpError::UnknownBoard { module, board })?
+            .clone();
+        apply_board(&mut b, c)?;
+        let m = self.layout.module_mut(module).expect("checked");
+        *m.boards.iter_mut().find(|x| x.id == board).expect("checked") = b;
+        self.changed();
+        self.board_view(module, board)
+    }
+
+    /// Delete a board of a module built by hand.
+    pub fn delete_board(&mut self, module: u64, board: u64) -> Result<ModuleView, OpError> {
+        let m = self
+            .layout
+            .module_mut(module)
+            .ok_or(OpError::UnknownModule(module))?;
+        let before = m.boards.len();
+        m.boards.retain(|b| b.id != board);
+        if m.boards.len() == before {
+            return Err(OpError::UnknownBoard { module, board });
+        }
+        self.changed();
+        self.module_view(module)
     }
 
     /// Change how the benchwork is built (and switch it on or off).
@@ -1794,6 +1974,116 @@ pub fn describe_shape(g: &PieceGeometry) -> String {
 fn round(v: f64) -> f64 {
     let r = (v * 100.0).round() / 100.0;
     if r == 0.0 { 0.0 } else { r }
+}
+
+/// Apply changes to a board built by hand, checking them first.
+fn apply_board(b: &mut benchwork::HandBoard, c: &BoardChanges) -> Result<(), OpError> {
+    use railcraft_core::glam::DVec2;
+    let bad = |m: String| Err(OpError::InvalidBoard(m));
+    if let Some(k) = c.kind {
+        if k == benchwork::BenchPartKind::Trackbed {
+            return bad("the trackbed is always generated from the track".into());
+        }
+        if k.is_sheet() != b.kind.is_sheet() {
+            return bad(format!(
+                "a {} can't become a {}: timber stays timber, sheets stay sheets",
+                b.kind.name().to_lowercase(),
+                k.name().to_lowercase()
+            ));
+        }
+        b.kind = k;
+    }
+    if b.kind == benchwork::BenchPartKind::Trackbed {
+        return bad("the trackbed is always generated from the track".into());
+    }
+    let finite = [
+        c.x1, c.y1, c.x2, c.y2, c.length, c.angle, c.dx, c.dy, c.width, c.depth, c.top, c.bottom,
+    ]
+    .into_iter()
+    .flatten()
+    .all(f64::is_finite);
+    if !finite {
+        return bad("numbers must be finite".into());
+    }
+    if b.kind.is_sheet() {
+        if c.x1.is_some()
+            || c.y1.is_some()
+            || c.x2.is_some()
+            || c.y2.is_some()
+            || c.length.is_some()
+            || c.angle.is_some()
+        {
+            return bad("a sheet has an outline, not a line: give outline (or dx, dy to move it)".into());
+        }
+        if let Some(o) = &c.outline {
+            if o.len() < 3 || o.iter().flatten().any(|v| !v.is_finite()) {
+                return bad("an outline needs at least three points".into());
+            }
+            b.outline = o.iter().map(|p| DVec2::new(p[0], p[1])).collect();
+            b.holes.clear();
+        }
+    } else {
+        if c.outline.is_some() {
+            return bad("timber has a line, not an outline: give x1, y1, x2, y2 (or length, angle)".into());
+        }
+        let (mut a, mut e) = (b.a, b.b);
+        a.x = c.x1.unwrap_or(a.x);
+        a.y = c.y1.unwrap_or(a.y);
+        e.x = c.x2.unwrap_or(e.x);
+        e.y = c.y2.unwrap_or(e.y);
+        if c.length.is_some() || c.angle.is_some() {
+            let dir = e - a;
+            let length = c.length.unwrap_or(dir.length());
+            let angle = c.angle.unwrap_or(dir.y.atan2(dir.x));
+            e = a + DVec2::from_angle(angle) * length;
+        }
+        if a.distance(e) < 1.0 {
+            return bad("a board's line must be at least 1 mm long".into());
+        }
+        (b.a, b.b) = (a, e);
+    }
+    if c.dx.is_some() || c.dy.is_some() {
+        let d = DVec2::new(c.dx.unwrap_or(0.0), c.dy.unwrap_or(0.0));
+        b.a += d;
+        b.b += d;
+        for p in b.outline.iter_mut().chain(b.holes.iter_mut().flatten()) {
+            *p += d;
+        }
+    }
+    for (v, name, lo, hi) in [(c.width, "width", 1.0, 500.0), (c.depth, "depth", 1.0, 500.0)] {
+        if let Some(v) = v
+            && !(lo..=hi).contains(&v)
+        {
+            return bad(format!("a {name} of {v} mm is out of range ({lo} to {hi})"));
+        }
+    }
+    for (v, name) in [(c.top, "top"), (c.bottom, "bottom")] {
+        if let Some(v) = v
+            && !(0.0..=3000.0).contains(&v)
+        {
+            return bad(format!(
+                "a {name} of {v} mm is out of range (0 to 3000 above the floor)"
+            ));
+        }
+    }
+    b.w = c.width.or(b.w);
+    b.d = c.depth.or(b.d);
+    b.top = c.top.or(b.top);
+    b.bottom = c.bottom.or(b.bottom);
+    for f in &c.follow {
+        match f {
+            BoardField::Width => b.w = None,
+            BoardField::Depth => b.d = None,
+            BoardField::Top => b.top = None,
+            BoardField::Bottom => b.bottom = None,
+        }
+    }
+    if let (Some(t), Some(bt)) = (b.top, b.bottom)
+        && t <= bt
+    {
+        return bad(format!("its top ({t} mm) must be above its bottom ({bt} mm)"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

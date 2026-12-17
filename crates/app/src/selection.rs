@@ -18,6 +18,8 @@ pub struct Selection {
     pub leg: Option<usize>,
     /// A board of the benchwork (beam, joist, leg, top, riser, roadbed).
     pub part: Option<PartRef>,
+    /// The board built by hand it is (in module `module`), to edit.
+    pub board: Option<u64>,
 }
 
 /// A board of the generated benchwork. The boards are worked out again on
@@ -103,6 +105,14 @@ impl Selection {
         if self.module.is_none() {
             self.leg = None;
         }
+        if let Some(b) = self.board
+            && !self
+                .module
+                .and_then(|m| layout.module(m))
+                .is_some_and(|m| m.boards.iter().any(|x| x.id == b))
+        {
+            self.board = None;
+        }
         if let Some(p) = self.part {
             let parts = &doc.benchwork().parts;
             let same = |i: usize| {
@@ -110,7 +120,18 @@ impl Selection {
                     .get(i)
                     .is_some_and(|q| q.kind == p.kind && centre(&q.outline).distance(p.at) < 1.0)
             };
-            self.part = if same(p.index) {
+            // A board built by hand is found by its id.
+            let by_board = self
+                .board
+                .and_then(|b| parts.iter().position(|q| q.board == Some(b)));
+            self.part = if let Some(index) = by_board {
+                let q = &parts[index];
+                Some(PartRef {
+                    index,
+                    kind: q.kind,
+                    at: centre(&q.outline),
+                })
+            } else if same(p.index) {
                 Some(p)
             } else {
                 (0..parts.len())

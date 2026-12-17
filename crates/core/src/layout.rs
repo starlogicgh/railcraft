@@ -359,8 +359,20 @@ impl Layout {
             top_height: None,
             style: None,
             legs: None,
+            by_hand: false,
+            boards: Vec::new(),
         });
         id
+    }
+
+    /// Add a board to a module built by hand; returns its id, or `None`
+    /// if there is no such module.
+    pub fn add_board(&mut self, module: u64, mut board: crate::benchwork::HandBoard) -> Option<u64> {
+        self.module(module)?;
+        let id = self.next();
+        board.id = id;
+        self.module_mut(module)?.boards.push(board);
+        Some(id)
     }
 
     pub fn module(&self, id: u64) -> Option<&crate::benchwork::BenchModule> {
@@ -391,6 +403,7 @@ impl Layout {
             .chain(self.blocks.iter().map(|b| b.id.0))
             .chain(self.shapes.iter().map(|s| s.id.0))
             .chain(self.modules.iter().map(|m| m.id))
+            .chain(self.modules.iter().flat_map(|m| m.boards.iter().map(|b| b.id)))
             .max()
             .unwrap_or(0);
         self.next_id = self.next_id.max(max_id + 1);

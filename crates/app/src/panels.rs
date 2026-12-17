@@ -12,8 +12,8 @@ use railcraft_core::{
     BenchLayer, BenchPartKind, BenchStyle, BenchworkSettings, Color, TrackSupport, TrackbedMode,
 };
 use railcraft_document::{
-    BenchworkChanges, BlockChanges, Document, LayerChanges, LayerKindView, LayerView, ModuleChanges,
-    ModuleStyle, PieceView, ShapeGeometry, ShapeStyle,
+    BenchworkChanges, BlockChanges, BoardChanges, BoardField, Document, LayerChanges, LayerKindView,
+    LayerView, ModuleChanges, ModuleStyle, PieceView, ShapeGeometry, ShapeStyle,
 };
 
 /// A change chosen inside a row, applied after the row is drawn.
@@ -317,7 +317,12 @@ impl RailCraftApp {
         {
             return self.layer_properties(ui, doc, id);
         }
-        if let Some(p) = self.sel.part {
+        if let (Some(module), Some(board)) = (self.sel.module, self.sel.board) {
+            self.board_properties(ui, doc, module, board);
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+        } else if let Some(p) = self.sel.part {
             self.part_properties(ui, doc, p);
             if self.sel.module.is_some() {
                 ui.add_space(6.0);
@@ -620,6 +625,196 @@ impl RailCraftApp {
         }
     }
 
+    /// A board built by hand, to place exactly: its ends (or outline), sizes
+    /// and heights; what isn't set follows the module and the settings.
+    fn board_properties(&mut self, ui: &mut egui::Ui, doc: &mut Document, module: u64, board: u64) {
+        use railcraft_core::BenchPartKind as K;
+        let Ok(b) = doc.board_view(module, board) else {
+            return;
+        };
+        let sheet = b.kind.is_sheet();
+        let upright = matches!(b.kind, K::Leg | K::Riser);
+        let mut c = BoardChanges::default();
+        let mut delete = false;
+        let mm = |ui: &mut egui::Ui, v: &mut f64| {
+            ui.add(egui::DragValue::new(v).suffix(" mm").speed(1.0).max_decimals(1))
+                .changed()
+        };
+        let auto = |ui: &mut egui::Ui, field: BoardField, value: f64, c: &mut BoardChanges| {
+            ui.horizontal(|ui| {
+                let mut v = value;
+                if mm(ui, &mut v) {
+                    match field {
+                        BoardField::Width => c.width = Some(v),
+                        BoardField::Depth => c.depth = Some(v),
+                        BoardField::Top => c.top = Some(v),
+                        BoardField::Bottom => c.bottom = Some(v),
+                    }
+                }
+                if b.set.contains(&field) {
+                    if ui
+                        .small_button("auto")
+                        .on_hover_text("Follow the module and the settings again")
+                        .clicked()
+                    {
+                        c.follow.push(field);
+                    }
+                } else {
+                    ui.label(weak("auto"))
+                        .on_hover_text("Follows the module and the settings; type a value to set it");
+                }
+            });
+        };
+        egui::Grid::new("board_props")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(weak("Board"));
+                let kinds: &[K] = if sheet {
+                    &[K::Top, K::Roadbed]
+                } else {
+                    &[K::SideBeam, K::EndBeam, K::Joist, K::Leg, K::Riser]
+                };
+                egui::ComboBox::from_id_salt(("board_kind", board))
+                    .selected_text(RichText::new(b.kind.name()).strong())
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for &k in kinds {
+                            if ui.selectable_label(k == b.kind, k.name()).clicked() && k != b.kind {
+                                c.kind = Some(k);
+                            }
+                        }
+                    });
+                ui.end_row();
+                if sheet {
+                    let (lo, hi) = b
+                        .outline
+                        .iter()
+                        .fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| {
+                            (
+                                [lo[0].min(p[0]), lo[1].min(p[1])],
+                                [hi[0].max(p[0]), hi[1].max(p[1])],
+                            )
+                        });
+                    ui.label(weak("Left x"))
+                        .on_hover_text("Its leftmost edge; the sheet moves with it");
+                    let mut x = lo[0];
+                    if mm(ui, &mut x) {
+                        c.dx = Some(x - lo[0]);
+                    }
+                    ui.end_row();
+                    ui.label(weak("Bottom y"))
+                        .on_hover_text("Its lowest edge in plan; the sheet moves with it");
+                    let mut y = lo[1];
+                    if mm(ui, &mut y) {
+                        c.dy = Some(y - lo[1]);
+                    }
+                    ui.end_row();
+                    ui.label(weak("Size"));
+                    ui.label(format!(
+                        "{:.0} × {:.0} mm, {} corners",
+                        hi[0] - lo[0],
+                        hi[1] - lo[1],
+                        b.outline.len()
+                    ));
+                    ui.end_row();
+                } else {
+                    let ends = [
+                        ("Start x", b.x1, &mut c.x1),
+                        ("Start y", b.y1, &mut c.y1),
+                        ("End x", b.x2, &mut c.x2),
+                        ("End y", b.y2, &mut c.y2),
+                    ];
+                    for (name, value, change) in ends {
+                        ui.label(weak(name));
+                        let mut v = value;
+                        if mm(ui, &mut v) {
+                            *change = Some(v);
+                        }
+                        ui.end_row();
+                    }
+                    ui.label(weak("Length"))
+                        .on_hover_text("Along its line; the end moves");
+                    let mut l = b.length;
+                    if mm(ui, &mut l) {
+                        c.length = Some(l.max(1.0));
+                    }
+                    ui.end_row();
+                    ui.label(weak("Angle"));
+                    let mut deg = b.angle.to_degrees();
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut deg)
+                                .suffix("°")
+                                .speed(0.5)
+                                .max_decimals(2),
+                        )
+                        .on_hover_text(
+                            "Direction, counter-clockwise from the x axis, turning about the start",
+                        )
+                        .changed()
+                    {
+                        c.angle = Some(deg.to_radians());
+                    }
+                    ui.end_row();
+                    ui.label(weak("Width")).on_hover_text("Across its line, in plan");
+                    auto(ui, BoardField::Width, b.width, &mut c);
+                    ui.end_row();
+                }
+                if !upright {
+                    ui.label(weak(if sheet { "Thickness" } else { "Depth" }));
+                    auto(ui, BoardField::Depth, b.depth, &mut c);
+                    ui.end_row();
+                }
+                ui.label(weak("Top")).on_hover_text("Above the floor");
+                auto(ui, BoardField::Top, b.z_top, &mut c);
+                ui.end_row();
+                ui.label(weak("Bottom")).on_hover_text("Above the floor");
+                auto(ui, BoardField::Bottom, b.z_bottom, &mut c);
+                ui.end_row();
+                let part = doc.benchwork().parts.iter().find(|p| p.board == Some(board));
+                if let Some(p) = part {
+                    ui.label(weak("Cut"));
+                    ui.label(if sheet {
+                        format!(
+                            "{:.0} × {:.0} mm, {:.0} mm plywood",
+                            p.length, p.width, p.thickness
+                        )
+                    } else {
+                        format!(
+                            "{:.0} mm of {:.0} × {:.0}",
+                            p.length,
+                            p.thickness,
+                            if upright {
+                                p.width.max(p.thickness)
+                            } else {
+                                p.width
+                            }
+                        )
+                    });
+                    ui.end_row();
+                }
+            });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Delete board").clicked() {
+                delete = true;
+            }
+            ui.label(weak("or press Delete"));
+        });
+        if c != BoardChanges::default() {
+            let r = doc.update_board(module, board, &c);
+            self.report(r);
+        }
+        if delete {
+            let r = doc.delete_board(module, board);
+            if self.report(r).is_some() {
+                self.sel.board = None;
+                self.sel.part = None;
+            }
+        }
+    }
+
     /// A board of the benchwork: what it is, its cut size and where it sits.
     fn part_properties(&mut self, ui: &mut egui::Ui, doc: &mut Document, r: crate::selection::PartRef) {
         let bench = doc.benchwork();
@@ -681,6 +876,35 @@ impl RailCraftApp {
                     ui.end_row();
                 }
             });
+        let drawn = module.and_then(|m| m.drawn);
+        if let Some(id) = drawn {
+            ui.add_space(6.0);
+            ui.label(weak(
+                "This board follows the module's settings. Build the module by hand to set where \
+                 this board goes, its size and its height.",
+            ));
+            if ui.button("Build by hand").clicked() {
+                let (kind, at) = (r.kind, r.at);
+                let built = doc.build_by_hand(id);
+                if self.report(built).is_some() {
+                    // Select the same board, now one of the module's own.
+                    let board = doc
+                        .benchwork()
+                        .parts
+                        .iter()
+                        .filter(|p| p.kind == kind && p.board.is_some())
+                        .min_by(|a, b| {
+                            let da = crate::selection::centre(&a.outline).distance(at);
+                            let db = crate::selection::centre(&b.outline).distance(at);
+                            da.total_cmp(&db)
+                        })
+                        .and_then(|p| p.board);
+                    self.sel.board = board;
+                    self.sel.module = Some(id);
+                    self.sel.leg = None;
+                }
+            }
+        }
         if generated {
             ui.add_space(6.0);
             ui.label(weak(
@@ -811,53 +1035,115 @@ impl RailCraftApp {
                     });
                 ui.end_row();
 
-                ui.label(weak("Legs"));
-                ui.horizontal(|ui| {
-                    ui.label(if m.legs_by_hand {
-                        format!("{} placed by hand", m.legs.len())
-                    } else {
-                        format!("{} spread automatically", m.legs.len())
-                    });
-                    if m.legs_by_hand && ui.small_button("Spread again").clicked() {
-                        changes.auto_legs = Some(true);
-                    }
-                });
-                ui.end_row();
-                ui.label("");
-                if ui
-                    .small_button("Add a leg")
-                    .on_hover_text("In the middle of the module; drag it where you want it")
-                    .clicked()
-                {
-                    let (x, y) = ((m.x1 + m.x2) / 2.0, (m.y1 + m.y2) / 2.0);
-                    leg_action = Some(LegEdit::Add(x, y));
-                }
-                ui.end_row();
-
-                if let Some(leg) = self.sel.leg
-                    && let Some(at) = m.legs.get(leg)
-                {
-                    ui.label(weak(format!("Leg {}", leg + 1)));
+                if m.by_hand {
+                    ui.label(weak("Frame"));
+                    ui.label(format!("{} boards, built by hand", m.boards.len()));
+                    ui.end_row();
+                } else {
+                    ui.label(weak("Legs"));
                     ui.horizontal(|ui| {
-                        let (mut x, mut y) = (at[0], at[1]);
-                        if mm(ui, &mut x) | mm(ui, &mut y) {
-                            leg_action = Some(LegEdit::Move(leg, x, y));
-                        }
-                        if ui.small_button("Remove").clicked() {
-                            leg_action = Some(LegEdit::Remove(leg));
+                        ui.label(if m.legs_by_hand {
+                            format!("{} placed by hand", m.legs.len())
+                        } else {
+                            format!("{} spread automatically", m.legs.len())
+                        });
+                        if m.legs_by_hand && ui.small_button("Spread again").clicked() {
+                            changes.auto_legs = Some(true);
                         }
                     });
                     ui.end_row();
+                    ui.label("");
+                    if ui
+                        .small_button("Add a leg")
+                        .on_hover_text("In the middle of the module; drag it where you want it")
+                        .clicked()
+                    {
+                        let (x, y) = ((m.x1 + m.x2) / 2.0, (m.y1 + m.y2) / 2.0);
+                        leg_action = Some(LegEdit::Add(x, y));
+                    }
+                    ui.end_row();
+
+                    if let Some(leg) = self.sel.leg
+                        && let Some(at) = m.legs.get(leg)
+                    {
+                        ui.label(weak(format!("Leg {}", leg + 1)));
+                        ui.horizontal(|ui| {
+                            let (mut x, mut y) = (at[0], at[1]);
+                            if mm(ui, &mut x) | mm(ui, &mut y) {
+                                leg_action = Some(LegEdit::Move(leg, x, y));
+                            }
+                            if ui.small_button("Remove").clicked() {
+                                leg_action = Some(LegEdit::Remove(leg));
+                            }
+                        });
+                        ui.end_row();
+                    }
                 }
             });
         ui.add_space(6.0);
-        ui.label(weak(
+        ui.label(weak(if m.by_hand {
+            "On the plan: drag the module to move it with its boards, an edge to resize it. \
+             Draw boards with the Board tool (B); click one to edit it exactly."
+        } else {
             "On the plan: drag the module to move it, an edge to resize it, a leg to move it. \
-             Delete removes the selected leg, or the module.",
-        ));
+             Delete removes the selected leg, or the module."
+        }));
         ui.add_space(6.0);
-        if ui.button("Delete module").clicked() {
-            delete = true;
+        let mut by_hand = None;
+        ui.horizontal(|ui| {
+            if !m.by_hand {
+                if ui
+                    .button("Build by hand")
+                    .on_hover_text(
+                        "Start from a copy of its generated boards, then move, change, add or delete them",
+                    )
+                    .clicked()
+                {
+                    by_hand = Some(true);
+                }
+            } else {
+                // Throwing hand-made boards away takes a second click.
+                let confirm = ui.make_persistent_id(("generate_again", id));
+                let asked = ui.data(|d| d.get_temp::<bool>(confirm)).unwrap_or(false);
+                let text = if asked {
+                    format!("Click again to throw away {} boards", m.boards.len())
+                } else {
+                    "Generate again".to_owned()
+                };
+                if ui
+                    .button(text)
+                    .on_hover_text("Go back to a generated frame")
+                    .clicked()
+                {
+                    if asked {
+                        by_hand = Some(false);
+                    }
+                    ui.data_mut(|d| d.insert_temp(confirm, !asked));
+                }
+            }
+            if ui.button("Delete module").clicked() {
+                delete = true;
+            }
+        });
+        match by_hand {
+            Some(true) => {
+                let r = doc.build_by_hand(id);
+                if self.report(r).is_some() {
+                    self.canvas.show_benchwork = true;
+                    self.message = Some(
+                        "Built by hand: click a board to edit it, or draw more with the Board tool (B)."
+                            .into(),
+                    );
+                }
+            }
+            Some(false) => {
+                let r = doc.generate_again(id);
+                if self.report(r).is_some() {
+                    self.sel.board = None;
+                    self.sel.part = None;
+                }
+            }
+            None => {}
         }
 
         if changes != ModuleChanges::default() {
@@ -1579,6 +1865,9 @@ impl RailCraftApp {
                         } else {
                             "  ·  table"
                         };
+                    }
+                    if m.by_hand {
+                        text += "  ·  by hand";
                     }
                     if ui
                         .selectable_label(self.sel.module == Some(id), text)

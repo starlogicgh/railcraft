@@ -11,9 +11,9 @@ pub const DESIGN_EXTENSION: &str = "railcraft";
 /// 1: track pieces only. 2: layers, blocks, shapes and heights.
 /// 3: benchwork settings. 4: track support per piece (bridges) and
 /// roadbed/trackbed widths. (5 and 6 are on the controller branch.)
-/// 7: benchwork modules drawn by hand.
+/// 7: benchwork modules drawn by hand. 8: modules built board by board.
 /// Older versions load: missing parts get defaults (see `Layout::normalize`).
-pub const DESIGN_FORMAT_VERSION: u32 = 7;
+pub const DESIGN_FORMAT_VERSION: u32 = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -96,7 +96,7 @@ mod tests {
         m.legs = Some(vec![railcraft_core::glam::DVec2::new(40.0, 40.0)]);
         let file = DesignFile::new(layout);
         let json = file.to_json().unwrap();
-        assert!(json.contains("\"format_version\": 7"), "{json}");
+        assert!(json.contains("\"format_version\": 8"), "{json}");
         assert_eq!(DesignFile::from_json(&json).unwrap(), file);
 
         let old = r#"{"format_version": 4, "layout": {"name": "v4", "pieces": [], "next_id": 1}}"#;
@@ -106,6 +106,40 @@ mod tests {
             loaded.layout.benchwork.fill_rest,
             "older files fill in everything, as before"
         );
+    }
+
+    #[test]
+    fn boards_built_by_hand_round_trip_and_version_7_files_have_none() {
+        use railcraft_core::{BenchPartKind, HandBoard, glam::DVec2};
+        let mut layout = Layout::new("Test");
+        let id = layout.add_module("Station", DVec2::ZERO, DVec2::new(1200.0, 600.0));
+        layout.module_mut(id).unwrap().by_hand = true;
+        let mut joist = HandBoard::timber(
+            BenchPartKind::Joist,
+            DVec2::new(600.0, 18.0),
+            DVec2::new(600.0, 582.0),
+        );
+        joist.d = Some(45.0);
+        joist.top = Some(980.0);
+        layout.add_board(id, joist).unwrap();
+        let top = HandBoard::sheet(
+            BenchPartKind::Top,
+            vec![DVec2::ZERO, DVec2::new(1200.0, 0.0), DVec2::new(1200.0, 600.0)],
+        );
+        layout.add_board(id, top).unwrap();
+        assert_eq!(
+            layout.add_board(999, HandBoard::timber(BenchPartKind::Leg, DVec2::ZERO, DVec2::X)),
+            None
+        );
+        let file = DesignFile::new(layout);
+        let json = file.to_json().unwrap();
+        assert_eq!(DesignFile::from_json(&json).unwrap(), file);
+
+        let v7 = r#"{"format_version": 7, "layout": {"name": "v7", "pieces": [], "next_id": 2,
+            "modules": [{"id": 1, "name": "A", "min": [0.0, 0.0], "max": [1000.0, 500.0]}]}}"#;
+        let loaded = DesignFile::from_json(v7).unwrap();
+        let a = &loaded.layout.modules[0];
+        assert!(!a.by_hand && a.boards.is_empty());
     }
 
     #[test]

@@ -76,6 +76,11 @@ async fn agent_builds_a_siding() {
         "add_leg",
         "move_leg",
         "remove_leg",
+        "build_by_hand",
+        "generate_again",
+        "add_board",
+        "update_board",
+        "delete_board",
         "export_model",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}: {names:?}");
@@ -785,4 +790,231 @@ async fn agent_adds_a_bought_locomotive_with_pictures() {
     assert!(kinds.contains("signal") && kinds.contains("decoder"), "{kinds}");
     client.cancel().await.ok();
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn agent_builds_a_module_board_by_board() {
+    let doc = Document::new().shared();
+    let client = connect(doc.clone()).await;
+    // 8 straights along x: 0 to 1506.4 mm, at height 0 (1000 mm up).
+    let mut last = structured(
+        &call(
+            &client,
+            "add_piece",
+            json!({"system": "marklin-c", "article": "24188"}),
+        )
+        .await,
+    )["id"]
+        .as_u64()
+        .unwrap();
+    for _ in 0..7 {
+        let r = call(
+            &client,
+            "add_piece",
+            json!({"system": "marklin-c", "article": "24188", "attach_to": {"piece": last, "connector": 1}}),
+        )
+        .await;
+        last = structured(&r)["id"].as_u64().unwrap();
+    }
+    let error = |r: &CallToolResult| {
+        assert_eq!(r.is_error, Some(true), "{r:?}");
+        format!("{:?}", r.content)
+    };
+    // One module, lowered 100 mm: a top, frame, legs, roadbed and risers.
+    let line = call(
+        &client,
+        "create_module",
+        json!({"name": "Line", "x1": -100, "y1": -150, "x2": 1610, "y2": 150}),
+    )
+    .await;
+    let id = structured(&line)["id"].as_u64().unwrap();
+    call(&client, "update_module", json!({"module": id, "top_height": 900})).await;
+    let bench = || async { structured(&call(&client, "get_benchwork", json!({})).await).clone() };
+    let generated = bench().await;
+
+    let r = call(
+        &client,
+        "add_board",
+        json!({"module": id, "kind": "joist", "x1": 500, "y1": -132, "x2": 500, "y2": 132}),
+    )
+    .await;
+    assert!(error(&r).contains("Line is generated: build_by_hand first"));
+
+    // Build by hand: the same boards, now with ids.
+    let built = structured(&call(&client, "build_by_hand", json!({"module": id})).await).clone();
+    assert_eq!(built["by_hand"], json!(true));
+    let kinds: Vec<&str> = built["boards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["kind"].as_str().unwrap())
+        .collect();
+    for k in ["top", "side_beam", "end_beam", "joist", "leg", "roadbed", "riser"] {
+        assert!(kinds.contains(&k), "{k} in {kinds:?}");
+    }
+    assert!(!kinds.contains(&"trackbed"));
+    assert_eq!(
+        bench().await["cut_list"],
+        generated["cut_list"],
+        "nothing changes yet"
+    );
+    let r = call(&client, "build_by_hand", json!({"module": id})).await;
+    assert!(error(&r).contains("already built by hand"));
+
+    // An extra joist, placed exactly: it sits in the frame (900 - 12 mm plywood).
+    let joist = call(
+        &client,
+        "add_board",
+        json!({"module": id, "kind": "joist", "x1": 500, "y1": -132, "x2": 500, "y2": 132}),
+    )
+    .await;
+    let joist = structured(&joist).clone();
+    let jid = joist["id"].as_u64().unwrap();
+    assert_eq!(
+        (
+            joist["length"].clone(),
+            joist["z_top"].clone(),
+            joist["z_bottom"].clone(),
+            joist["set"].clone()
+        ),
+        (json!(264.0), json!(888.0), json!(818.0), json!([]))
+    );
+    assert_eq!(joist["layer"], json!("frame"));
+    // Lower it and make it wider; then let its top follow the frame again.
+    let r = call(
+        &client,
+        "update_board",
+        json!({"module": id, "board": jid, "top": 870, "width": 22}),
+    )
+    .await;
+    let r = structured(&r).clone();
+    assert_eq!(
+        (r["z_top"].clone(), r["width"].clone()),
+        (json!(870.0), json!(22.0))
+    );
+    assert_eq!(r["set"], json!(["width", "top"]));
+    let r = call(
+        &client,
+        "update_board",
+        json!({"module": id, "board": jid, "follow": ["top"]}),
+    )
+    .await;
+    assert_eq!(structured(&r)["z_top"], json!(888.0));
+    // Length and angle about its first end, then move it along.
+    let r = call(
+        &client,
+        "update_board",
+        json!({"module": id, "board": jid, "length": 200, "angle": std::f64::consts::FRAC_PI_2}),
+    )
+    .await;
+    let r = structured(&r).clone();
+    assert_eq!((r["x2"].clone(), r["y2"].clone()), (json!(500.0), json!(68.0)));
+    let r = call(
+        &client,
+        "update_board",
+        json!({"module": id, "board": jid, "dx": 100}),
+    )
+    .await;
+    assert_eq!(structured(&r)["x1"], json!(600.0));
+    let parts = structured(&call(&client, "get_benchwork", json!({"include_parts": true})).await).clone();
+    assert!(
+        parts["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["board"] == json!(jid) && p["thickness"] == json!(22.0)),
+        "the built part knows its board"
+    );
+
+    // A riser under the track reaches up to the roadbed under it.
+    let riser = call(
+        &client,
+        "add_board",
+        json!({"module": id, "kind": "riser", "x1": 700, "y1": -35, "x2": 700, "y2": 35}),
+    )
+    .await;
+    let riser = structured(&riser).clone();
+    assert_eq!(
+        (riser["z_bottom"].clone(), riser["z_top"].clone()),
+        (json!(900.0), json!(988.0))
+    );
+
+    // Moving the module takes its boards along; resizing it doesn't.
+    call(
+        &client,
+        "update_module",
+        json!({"module": id, "x1": -90, "x2": 1620}),
+    )
+    .await;
+    let r = call(&client, "update_module", json!({"module": id, "x2": 1650})).await;
+    let moved = structured(&r)["boards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == json!(riser["id"]))
+        .unwrap()
+        .clone();
+    assert_eq!(moved["x1"], json!(710.0));
+    call(&client, "update_module", json!({"module": id, "x2": 1620})).await;
+    let r = call(
+        &client,
+        "update_module",
+        json!({"module": id, "x1": -100, "x2": 1610}),
+    )
+    .await;
+    let back = structured(&r)["boards"].to_string();
+    assert!(back.contains(r#""x1":700.0"#), "moved back with it: {back}");
+
+    // Mistakes are explained.
+    let r = call(
+        &client,
+        "add_board",
+        json!({"module": id, "kind": "top", "x1": 0, "y1": 0, "x2": 10, "y2": 0}),
+    )
+    .await;
+    assert!(error(&r).contains("needs an outline"));
+    let r = call(
+        &client,
+        "update_board",
+        json!({"module": id, "board": jid, "kind": "top"}),
+    )
+    .await;
+    assert!(error(&r).contains("timber stays timber"));
+    let r = call(
+        &client,
+        "update_board",
+        json!({"module": id, "board": jid, "x2": 600, "y2": -132}),
+    )
+    .await;
+    assert!(error(&r).contains("at least 1 mm"));
+    let r = call(
+        &client,
+        "update_board",
+        json!({"module": id, "board": jid, "top": 800, "bottom": 850}),
+    )
+    .await;
+    assert!(error(&r).contains("must be above its bottom"));
+    let r = call(&client, "delete_board", json!({"module": id, "board": 999})).await;
+    assert!(error(&r).contains("has no board 999"));
+
+    // Take the roadbed away: the track has nothing under it.
+    let roadbed: Vec<u64> =
+        structured(&call(&client, "delete_board", json!({"module": id, "board": jid})).await)["boards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["kind"] == json!("roadbed"))
+            .map(|b| b["id"].as_u64().unwrap())
+            .collect();
+    assert!(!roadbed.is_empty());
+    for b in roadbed {
+        call(&client, "delete_board", json!({"module": id, "board": b})).await;
+    }
+    let warnings = bench().await["warnings"].to_string();
+    assert!(warnings.contains("in Line has nothing under it"), "{warnings}");
+
+    // Generated again: as at the start.
+    let again = structured(&call(&client, "generate_again", json!({"module": id})).await).clone();
+    assert_eq!((again.get("by_hand"), again.get("boards")), (None, None));
+    assert_eq!(bench().await["cut_list"], generated["cut_list"]);
 }
