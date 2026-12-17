@@ -1,3 +1,6 @@
+// No console window next to the app on Windows (debug builds keep it, for logs).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod canvas;
 mod operate;
 mod panels;
@@ -27,6 +30,10 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RailCraft")
+            .with_icon(std::sync::Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!("../../../packaging/icons/railcraft.png"))
+                    .expect("the app icon is a valid PNG"),
+            ))
             .with_inner_size([1440.0, 900.0]),
         ..Default::default()
     };

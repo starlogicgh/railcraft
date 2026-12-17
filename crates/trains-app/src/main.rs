@@ -4,6 +4,9 @@
 //! buildings and accessories. Agents work on the same collection through
 //! the built-in MCP server (port 7421).
 
+// No console window next to the app on Windows (debug builds keep it, for logs).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod editor;
 mod fields;
 
@@ -24,6 +27,12 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RailCraft Trains")
+            .with_icon(std::sync::Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!(
+                    "../../../packaging/icons/railcraft-trains.png"
+                ))
+                .expect("the app icon is a valid PNG"),
+            ))
             .with_inner_size([1280.0, 820.0])
             .with_drag_and_drop(true),
         ..Default::default()

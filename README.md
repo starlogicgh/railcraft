@@ -35,6 +35,9 @@ cargo run -p railcraft-trains     # the train library
 cargo test --workspace
 ```
 
+Installers for macOS and Windows are built on GitHub from a version tag; see
+[docs/releases.md](docs/releases.md).
+
 ## Agents (MCP)
 
 The desktop app runs an MCP server at `http://127.0.0.1:7420/mcp` while it is open.

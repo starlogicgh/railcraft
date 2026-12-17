@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- RailCraft: a turnout seen from above, on the app's dark canvas. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2c2e33"/>
+      <stop offset="1" stop-color="#18191c"/>
+    </linearGradient>
+    <clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+    <clipPath id="diverged"><rect x="0" y="0" width="1024" height="560"/></clipPath>
+    <clipPath id="common"><rect x="0" y="560" width="1024" height="464"/></clipPath>
+    <mask id="rails" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <g fill="none" stroke-width="104">
+        <path stroke="#fff" d="M 400 1000 L 400 40"/>
+        <path stroke="#fff" d="M 400 1000 L 400 900 C 400 620, 560 400, 1000 330"/>
+      </g>
+      <g fill="none" stroke-width="80">
+        <path stroke="#000" d="M 400 1000 L 400 40"/>
+        <path stroke="#000" d="M 400 1000 L 400 900 C 400 620, 560 400, 1000 330"/>
+      </g>
+    </mask>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <g clip-path="url(#tile)">
+    <g fill="none" stroke="#7a6450" stroke-width="160" stroke-dasharray="22 34">
+      <path d="M 400 1000 L 400 40"/>
+      <path clip-path="url(#diverged)" d="M 400 1000 L 400 900 C 400 620, 560 400, 1000 330"/>
+    </g>
+    <!-- the turnout's long sleepers, under both tracks -->
+    <path d="M 430 1000 L 430 40" clip-path="url(#common)" fill="none" stroke="#7a6450" stroke-width="220" stroke-dasharray="22 34"/>
+    <rect width="1024" height="1024" fill="#d6d9dd" mask="url(#rails)"/>
+  </g>
+  <path d="M 200 780 L 200 250 M 168 250 L 232 250 M 168 780 L 232 780" fill="none" stroke="#4c9cff" stroke-width="20" stroke-linecap="round"/>
+</svg>

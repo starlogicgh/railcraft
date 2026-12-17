@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- RailCraft Trains: a locomotive from the side, on the app's dark canvas. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2c2e33"/>
+      <stop offset="1" stop-color="#18191c"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#6fb2ff"/>
+      <stop offset="1" stop-color="#3a86e8"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <!-- pantograph -->
+  <path d="M 430 345 L 520 270 L 610 345 M 470 270 L 570 270" stroke="#cdd0d4" stroke-width="14" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- body with a sloped nose -->
+  <path d="M 205 640 L 205 400 Q 205 350 255 350 L 740 350 Q 790 350 805 395 L 845 560 Q 855 640 790 640 Z" fill="url(#body)"/>
+  <!-- windows -->
+  <rect x="250" y="400" width="90" height="80" rx="14" fill="#18191c"/>
+  <rect x="370" y="400" width="90" height="80" rx="14" fill="#18191c"/>
+  <rect x="490" y="400" width="90" height="80" rx="14" fill="#18191c"/>
+  <path d="M 640 400 L 760 400 L 785 480 L 640 480 Z" fill="#18191c"/>
+  <!-- stripe -->
+  <rect x="205" y="540" width="630" height="22" fill="#e8a838"/>
+  <!-- bogies and wheels -->
+  <rect x="240" y="640" width="210" height="30" rx="10" fill="#3a3d44"/>
+  <rect x="600" y="640" width="210" height="30" rx="10" fill="#3a3d44"/>
+  <g fill="#cdd0d4">
+    <circle cx="295" cy="700" r="42"/><circle cx="395" cy="700" r="42"/>
+    <circle cx="655" cy="700" r="42"/><circle cx="755" cy="700" r="42"/>
+  </g>
+  <g fill="#3a3d44">
+    <circle cx="295" cy="700" r="14"/><circle cx="395" cy="700" r="14"/>
+    <circle cx="655" cy="700" r="14"/><circle cx="755" cy="700" r="14"/>
+  </g>
+  <!-- rail -->
+  <rect x="160" y="742" width="704" height="22" rx="6" fill="#cdd0d4"/>
+  <g fill="#5b4a3a">
+    <rect x="180" y="770" width="60" height="26"/><rect x="290" y="770" width="60" height="26"/>
+    <rect x="400" y="770" width="60" height="26"/><rect x="510" y="770" width="60" height="26"/>
+    <rect x="620" y="770" width="60" height="26"/><rect x="730" y="770" width="60" height="26"/>
+  </g>
+</svg>

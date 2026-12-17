@@ -6,6 +6,29 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# Installers: `cargo packager --release` (see docs/releases.md).
+[package.metadata.packager]
+product-name = "RailCraft Trains"
+identifier = "io.github.starlogicgh.railcraft-trains"
+publisher = "starlogicgh"
+homepage = "https://github.com/starlogicgh/railcraft"
+long-description = "Keep your collection of locomotives, cars, sets, buildings and accessories. Agents work along through the built-in MCP server."
+copyright = "Copyright (c) 2026 starlogicgh. MIT licence."
+category = "Productivity"
+before-packaging-command = "cargo build --release -p railcraft-trains"
+binaries = [{ path = "railcraft-trains", main = true }]
+icons = ["../../packaging/icons/railcraft-trains.icns", "../../packaging/icons/railcraft-trains.ico", "../../packaging/icons/railcraft-trains.png"]
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+# Ad-hoc signed ("-"): not from an identified developer, but sealed, so macOS
+# offers "Open Anyway" instead of calling the app damaged.
+signing-identity = "-"
+
+[package.metadata.packager.nsis]
+installer-icon = "../../packaging/icons/railcraft-trains.ico"
+installer-mode = "currentUser"
+
 [dependencies]
 railcraft-roster.workspace = true
 railcraft-mcp.workspace = true
@@ -15,6 +38,9 @@ egui_extras.workspace = true
 image.workspace = true
 rfd.workspace = true
 tokio.workspace = true
+
+[build-dependencies]
+winresource = "0.1"
 
 [lints]
 workspace = true
