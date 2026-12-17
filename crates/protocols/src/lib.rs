@@ -1,100 +1,51 @@
-//! Command station drivers.
+//! Command stations: what the controller sends them and what it hears back.
 //!
-//! The PC never speaks DCC directly: it talks to a command station
-//! (Z21, DCC-EX, LocoNet, ECoS, Märklin CS, …), which drives the track.
-//! Every driver implements [`CommandStation`]. The [`Simulator`] lets the
-//! controller run without hardware.
+//! The PC never drives the rails itself: a command station does (a Märklin
+//! Gleisbox or Central Station, a Z21, DCC-EX…). The controller puts
+//! [`Command`]s in a [`StationLink`], which runs the connection on its own
+//! thread, sends them in order of importance through a [`CommandQueue`],
+//! and reports what happens as [`StationEvent`]s: feedback contacts, locos
+//! changed on a handheld, power, finished turnouts, a lost connection.
+//!
+//! Each kind of command station is a [`Station`]; the [`Simulator`] is one
+//! without hardware.
 
-use std::collections::HashMap;
+mod command;
+mod link;
+mod queue;
+mod simulator;
 
-#[derive(Debug, thiserror::Error)]
+pub use command::{Command, Direction, LocoAddress, LocoProtocol, MAX_SPEED, StationEvent};
+pub use link::StationLink;
+pub use queue::CommandQueue;
+pub use railcraft_core::switches::{AccessoryProtocol, Port};
+pub use simulator::Simulator;
+
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProtocolError {
-    #[error("not connected")]
+    #[error("not connected to the command station")]
     NotConnected,
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("the command station refused: {0}")]
+    Refused(String),
+    #[error("connection error: {0}")]
+    Io(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Direction {
-    Forward,
-    Reverse,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TurnoutPosition {
-    Straight,
-    Diverging,
-}
-
-pub trait CommandStation {
-    fn name(&self) -> &str;
-    fn set_track_power(&mut self, on: bool) -> Result<(), ProtocolError>;
-    /// `speed` is 0..=126 (128 speed steps; 0 = stop).
-    fn set_loco_speed(&mut self, address: u16, speed: u8, direction: Direction) -> Result<(), ProtocolError>;
-    fn set_loco_function(&mut self, address: u16, function: u8, on: bool) -> Result<(), ProtocolError>;
-    fn set_turnout(&mut self, address: u16, position: TurnoutPosition) -> Result<(), ProtocolError>;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LocoState {
-    pub speed: u8,
-    pub direction: Direction,
-}
-
-/// An in-memory command station for development and tests.
-#[derive(Debug, Default)]
-pub struct Simulator {
-    pub power: bool,
-    pub locos: HashMap<u16, LocoState>,
-    pub functions: HashMap<(u16, u8), bool>,
-    pub turnouts: HashMap<u16, TurnoutPosition>,
-}
-
-impl CommandStation for Simulator {
-    fn name(&self) -> &str {
-        "Simulator"
-    }
-
-    fn set_track_power(&mut self, on: bool) -> Result<(), ProtocolError> {
-        self.power = on;
-        Ok(())
-    }
-
-    fn set_loco_speed(&mut self, address: u16, speed: u8, direction: Direction) -> Result<(), ProtocolError> {
-        self.locos.insert(
-            address,
-            LocoState {
-                speed: speed.min(126),
-                direction,
-            },
-        );
-        Ok(())
-    }
-
-    fn set_loco_function(&mut self, address: u16, function: u8, on: bool) -> Result<(), ProtocolError> {
-        self.functions.insert((address, function), on);
-        Ok(())
-    }
-
-    fn set_turnout(&mut self, address: u16, position: TurnoutPosition) -> Result<(), ProtocolError> {
-        self.turnouts.insert(address, position);
-        Ok(())
+impl From<std::io::Error> for ProtocolError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn simulator_records_commands() {
-        let mut cs = Simulator::default();
-        cs.set_track_power(true).unwrap();
-        cs.set_loco_speed(3, 200, Direction::Forward).unwrap();
-        cs.set_turnout(12, TurnoutPosition::Diverging).unwrap();
-        assert!(cs.power);
-        assert_eq!(cs.locos[&3].speed, 126);
-        assert_eq!(cs.turnouts[&12], TurnoutPosition::Diverging);
-    }
+/// One kind of command station, as seen by the [`StationLink`] thread.
+/// `send` must not block for long; `poll` returns what arrived since the
+/// last call, waiting at most `wait`.
+pub trait Station: Send {
+    /// Shown in the UI, e.g. "Märklin CAN (192.168.1.40)".
+    fn name(&self) -> String;
+    fn connect(&mut self) -> Result<(), ProtocolError>;
+    fn send(&mut self, command: &Command) -> Result<(), ProtocolError>;
+    fn poll(&mut self, wait: Duration) -> Result<Vec<StationEvent>, ProtocolError>;
 }

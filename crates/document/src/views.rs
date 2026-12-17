@@ -53,7 +53,49 @@ pub struct PieceView {
     pub grade_percent: f64,
     /// benchwork (roadbed, trackbed, risers) or none (a bridge or viaduct).
     pub support: TrackSupport,
+    /// For turnouts and slips: their positions and how they are switched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<SwitchView>,
     pub connectors: Vec<ConnectorView>,
+}
+
+/// A turnout or slip: what positions it has and what switches it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SwitchView {
+    /// Position names, position 0 (the main route) first: straight,
+    /// diverging, left, right.
+    pub positions: Vec<String>,
+    /// Decoder addresses it needs: 1, or 2 for a three-way turnout.
+    pub addresses_needed: usize,
+    /// Decoder address(es), protocol, inverted, switching time; null when not set up yet.
+    pub control: Option<crate::SwitchControl>,
+    /// Logical name, e.g. "SS1-3"; null when it has none.
+    pub name: Option<String>,
+    /// The area (station, shadow station…) it belongs to, or null.
+    pub area: Option<u64>,
+}
+
+/// A part of the layout turnouts are grouped by: a station, a shadow
+/// station, a junction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AreaView {
+    pub id: u64,
+    pub name: String,
+    /// Short code that turnout names start with, e.g. "SS1".
+    pub code: String,
+    /// Its turnouts and slips, left to right.
+    pub switches: Vec<u64>,
+    /// Its blocks (station tracks, stretches of line).
+    pub blocks: Vec<u64>,
+}
+
+/// Changes to a turnout or slip; leave out what stays the same.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SwitchChanges {
+    /// Logical name; "" removes it. Names are unique.
+    pub name: Option<String>,
+    /// Area id; 0 takes it out of its area.
+    pub area: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -135,6 +177,9 @@ pub struct BlockView {
     pub pieces: Vec<u64>,
     /// Track length along the main route of its pieces, mm.
     pub length_mm: f64,
+    /// The area it belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area: Option<u64>,
 }
 
 /// Changes to a block; leave out what stays the same.
@@ -143,6 +188,8 @@ pub struct BlockChanges {
     pub name: Option<String>,
     /// "#rrggbb".
     pub color: Option<String>,
+    /// Area id to put it in; 0 takes it out of its area.
+    pub area: Option<u64>,
 }
 
 /// Shape geometry in mm.
@@ -254,6 +301,8 @@ pub struct LayoutView {
     /// In drawing order: below-track layers, track layers, above-track layers.
     pub layers: Vec<LayerView>,
     pub blocks: Vec<BlockView>,
+    /// Stations, shadow stations, junctions: turnouts are grouped by them.
+    pub areas: Vec<AreaView>,
     pub pieces: Vec<PieceView>,
     pub open_ends: Vec<OpenEnd>,
     pub shapes: Vec<ShapeView>,

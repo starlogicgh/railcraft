@@ -30,6 +30,10 @@ async fn call(client: &Client, tool: &'static str, args: Value) -> CallToolResul
         .expect("call succeeds at protocol level")
 }
 
+fn text(result: &CallToolResult) -> String {
+    format!("{:?}", result.content)
+}
+
 fn structured(result: &CallToolResult) -> &Value {
     assert_ne!(result.is_error, Some(true), "tool failed: {result:?}");
     result.structured_content.as_ref().expect("structured result")
@@ -62,6 +66,24 @@ async fn agent_builds_a_siding() {
         "delete_block",
         "set_pieces_block",
         "set_track_support",
+        "set_switch_control",
+        "start_operating",
+        "stop_operating",
+        "get_operation",
+        "set_power",
+        "emergency_stop",
+        "set_switch",
+        "drive",
+        "set_function",
+        "place_train",
+        "remove_train",
+        "send_train",
+        "create_area",
+        "update_area",
+        "delete_area",
+        "update_switch",
+        "group_switches",
+        "name_switches",
         "add_shape",
         "update_shape",
         "delete_shapes",
@@ -128,6 +150,369 @@ async fn agent_builds_a_siding() {
     // The shared document (what the GUI draws) sees the same layout.
     assert_eq!(doc.lock().unwrap().layout().pieces.len(), 3);
 
+    // The turnout gets its decoder address; a straight can't have one.
+    let r = call(
+        &client,
+        "set_switch_control",
+        json!({"piece": t_id, "addresses": [12], "inverted": true}),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    let layout = call(&client, "get_layout", json!({})).await;
+    let pieces = structured(&layout)["pieces"].as_array().unwrap().clone();
+    let turnout = pieces.iter().find(|p| p["id"] == json!(t_id)).unwrap();
+    assert_eq!(turnout["switch"]["positions"], json!(["straight", "diverging"]));
+    assert_eq!(turnout["switch"]["control"]["addresses"], json!([12]));
+    assert_eq!(turnout["switch"]["control"]["protocol"], json!("mm"));
+    assert_eq!(turnout["switch"]["control"]["switch_time_ms"], json!(200));
+    let straight = pieces.iter().find(|p| p["id"] != json!(t_id)).unwrap();
+    assert!(straight.get("switch").is_none());
+    let bad = call(
+        &client,
+        "set_switch_control",
+        json!({"piece": t_id, "addresses": [400]}),
+    )
+    .await;
+    assert_eq!(bad.is_error, Some(true));
+    assert!(text(&bad).contains("1–320"), "{}", text(&bad));
+    let bad = call(
+        &client,
+        "set_switch_control",
+        json!({"piece": straight["id"], "addresses": [3]}),
+    )
+    .await;
+    assert!(text(&bad).contains("doesn't switch"), "{}", text(&bad));
+
+    client.cancel().await.ok();
+}
+
+/// Poll get_operation until `ok` holds.
+async fn wait_for(client: &Client, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..200 {
+        let r = call(client, "get_operation", json!({})).await;
+        let v = structured(&r).clone();
+        if ok(&v) {
+            return v;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_groups_and_names_turnouts() {
+    let client = connect(Document::new().shared()).await;
+    // A turnout with a track on each branch; each track is a block.
+    let t = call(
+        &client,
+        "add_piece",
+        json!({"system": "marklin-c", "article": "24611"}),
+    )
+    .await;
+    let t = structured(&t)["id"].as_u64().unwrap();
+    let mut blocks = Vec::new();
+    for (i, connector) in [1, 2].into_iter().enumerate() {
+        let r = call(
+            &client,
+            "add_piece",
+            json!({"system": "marklin-c", "article": "24188", "attach_to": {"piece": t, "connector": connector}}),
+        )
+        .await;
+        let p = structured(&r)["id"].as_u64().unwrap();
+        let name = format!("Yard track {}", i + 1);
+        call(&client, "create_block", json!({"name": name, "pieces": [p]})).await;
+        blocks.push(p);
+    }
+    call(
+        &client,
+        "set_switch_control",
+        json!({"piece": t, "addresses": [5]}),
+    )
+    .await;
+
+    // Worked out from the track: one area, named after its tracks.
+    let r = call(&client, "group_switches", json!({})).await;
+    let area = &structured(&r)["areas"][0];
+    assert_eq!(area["name"], json!("Yard"), "{area}");
+    assert_eq!(area["code"], json!("YAR"));
+    assert_eq!(area["switches"], json!([t]));
+    let area_id = area["id"].as_u64().unwrap();
+    let r = call(&client, "update_area", json!({"area": area_id, "code": "Y"})).await;
+    assert_eq!(structured(&r)["code"], json!("Y"));
+
+    // Blocks belong to an area too.
+    let layout = structured(&call(&client, "get_layout", json!({})).await).clone();
+    let yard1 = layout["blocks"][0]["id"].as_u64().unwrap();
+    let r = call(&client, "update_block", json!({"block": yard1, "area": area_id})).await;
+    assert_eq!(structured(&r)["area"], json!(area_id), "{}", text(&r));
+    let r = call(&client, "update_block", json!({"block": yard1, "area": 999})).await;
+    assert!(text(&r).contains("999"), "{}", text(&r));
+    let layout = structured(&call(&client, "get_layout", json!({})).await).clone();
+    assert_eq!(layout["areas"][0]["blocks"], json!([yard1]));
+
+    let r = call(&client, "name_switches", json!({})).await;
+    assert_eq!(structured(&r)["named"], json!([{"piece": t, "name": "Y-1"}]));
+    let layout = structured(&call(&client, "get_layout", json!({})).await).clone();
+    let piece = layout["pieces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == json!(t))
+        .unwrap();
+    assert_eq!(piece["switch"]["name"], json!("Y-1"));
+    assert_eq!(piece["switch"]["area"], json!(area_id));
+
+    // By hand; names are unique.
+    let r = call(
+        &client,
+        "update_switch",
+        json!({"piece": t, "name": "Yard entry"}),
+    )
+    .await;
+    assert_eq!(structured(&r)["switch"]["name"], json!("Yard entry"));
+    let r = call(&client, "update_switch", json!({"piece": blocks[0], "name": "X"})).await;
+    assert!(text(&r).contains("only turnouts and slips"), "{}", text(&r));
+
+    // Operating: set it by name; the log uses the name.
+    call(&client, "start_operating", json!({})).await;
+    wait_for(&client, "connection", |v| v["connected_to"] == json!("Simulator")).await;
+    call(&client, "set_power", json!({"on": true})).await;
+    wait_for(&client, "power", |v| v["power"] == json!("on")).await;
+    let r = call(
+        &client,
+        "set_switch",
+        json!({"piece": "yard entry", "position": "diverging"}),
+    )
+    .await;
+    assert!(
+        text(&r).contains("Switching Yard entry to diverging."),
+        "{}",
+        text(&r)
+    );
+    let op = wait_for(&client, "turnout", |v| {
+        v["switches"][0]["position"] == json!("diverging")
+    })
+    .await;
+    assert_eq!(op["switches"][0]["area"], json!("Yard"));
+    let block = op["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == json!(yard1))
+        .unwrap();
+    assert_eq!(block["area"], json!("Yard"), "{block}");
+    let r = call(
+        &client,
+        "set_switch",
+        json!({"piece": "nope", "position": "straight"}),
+    )
+    .await;
+    assert!(text(&r).contains("Yard entry"), "{}", text(&r));
+
+    call(&client, "delete_area", json!({"area": area_id})).await;
+    let layout = structured(&call(&client, "get_layout", json!({})).await).clone();
+    assert_eq!(layout["areas"], json!([]));
+    assert_eq!(layout["blocks"][0].get("area"), None);
+    client.cancel().await.ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_places_a_train_and_sends_it_somewhere() {
+    let client = connect(Document::new().shared()).await;
+    // Six straight pieces in a row: blocks "West" and "East".
+    let mut pieces = Vec::new();
+    for i in 0..6 {
+        let args = match pieces.last() {
+            None => json!({"system": "marklin-c", "article": "24188"}),
+            Some(&prev) => json!({"system": "marklin-c", "article": "24188",
+                                  "attach_to": {"piece": prev, "connector": 1}}),
+        };
+        let r = call(&client, "add_piece", args).await;
+        assert_ne!(r.is_error, Some(true), "piece {i}: {r:?}");
+        pieces.push(structured(&r)["id"].as_u64().unwrap());
+    }
+    let west = call(
+        &client,
+        "create_block",
+        json!({"name": "West", "pieces": &pieces[..3]}),
+    )
+    .await;
+    let west = structured(&west)["id"].as_u64().unwrap();
+    let east = call(
+        &client,
+        "create_block",
+        json!({"name": "East", "pieces": &pieces[3..]}),
+    )
+    .await;
+    let east = structured(&east)["id"].as_u64().unwrap();
+
+    call(&client, "start_operating", json!({})).await;
+    wait_for(&client, "connection", |v| v["connected_to"] == json!("Simulator")).await;
+    call(&client, "set_power", json!({"on": true})).await;
+    wait_for(&client, "power", |v| v["power"] == json!("on")).await;
+
+    // Wrong block: refused with the blocks there are.
+    let r = call(&client, "place_train", json!({"train": "MM 21", "block": "Yard"})).await;
+    assert!(
+        text(&r).contains("West (") && text(&r).contains("East ("),
+        "{}",
+        text(&r)
+    );
+
+    let r = call(
+        &client,
+        "place_train",
+        json!({"train": "MM 21", "block": "West", "facing": "East"}),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    let op = wait_for(&client, "occupied", |v| v["blocks"][0]["occupied"] == json!(true)).await;
+    assert_eq!(op["trains"][0]["block"], json!(west));
+    assert_eq!(op["blocks"][0]["train"], json!("MM 21"));
+
+    // Behind it is the end of the track.
+    let r = call(
+        &client,
+        "send_train",
+        json!({"train": "MM 21", "destination": "West"}),
+    )
+    .await;
+    assert!(text(&r).contains("already in West"), "{}", text(&r));
+
+    let r = call(
+        &client,
+        "send_train",
+        json!({"train": "MM 21", "destination": "East", "speed_percent": 100}),
+    )
+    .await;
+    assert!(text(&r).contains("goes to East"), "{}", text(&r));
+    let op = wait_for_long(&client, "arrival", |v| {
+        v["trains"][0]["block"] == json!(east) && v["trains"][0]["destination"].is_null()
+    })
+    .await;
+    assert_eq!(op["trains"][0]["speed"], json!(0));
+    let log: Vec<String> = op["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(log.iter().any(|l| l == "MM 21 has arrived in East."), "{log:?}");
+    // The simulator agrees: the train left West.
+    wait_for(&client, "west free", |v| {
+        v["blocks"][0]["occupied"] == json!(false)
+    })
+    .await;
+
+    let r = call(&client, "remove_train", json!({"train": "MM 21"})).await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    let op = structured(&call(&client, "get_operation", json!({})).await).clone();
+    assert_eq!(op["trains"], json!([]));
+    client.cancel().await.ok();
+}
+
+/// Like `wait_for`, for things that take seconds (a train running).
+async fn wait_for_long(client: &Client, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..100 {
+        let r = call(client, "get_operation", json!({})).await;
+        let v = structured(&r).clone();
+        if ok(&v) {
+            return v;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let r = call(client, "get_operation", json!({})).await;
+    panic!("timed out waiting for {what}: {:#}", structured(&r));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_operates_the_layout() {
+    let client = connect(Document::new().shared()).await;
+    let t = call(
+        &client,
+        "add_piece",
+        json!({"system": "marklin-c", "article": "24611"}),
+    )
+    .await;
+    let t_id = structured(&t)["id"].as_u64().unwrap();
+    call(
+        &client,
+        "set_switch_control",
+        json!({"piece": t_id, "addresses": [1]}),
+    )
+    .await;
+
+    // Nothing runs before operating starts.
+    let r = call(&client, "drive", json!({"loco": "MM 21", "speed_percent": 40})).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("start operating"), "{}", text(&r));
+
+    let r = call(&client, "start_operating", json!({"station": "simulator"})).await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    let op = wait_for(&client, "connection", |v| v["connected_to"] == json!("Simulator")).await;
+    assert_eq!(op["switches"][0]["piece"], json!(t_id));
+    assert_eq!(op["switches"][0]["has_decoder"], json!(true));
+
+    // Power is not on yet: refused, with the reason.
+    let r = call(&client, "drive", json!({"loco": "MM 21", "speed_percent": 40})).await;
+    assert!(text(&r).contains("power is off"), "{}", text(&r));
+
+    call(&client, "set_power", json!({"on": true})).await;
+    wait_for(&client, "power", |v| v["power"] == json!("on")).await;
+    let r = call(
+        &client,
+        "drive",
+        json!({"loco": "MM 21", "speed_percent": 40, "direction": "forward"}),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    call(
+        &client,
+        "set_function",
+        json!({"loco": "MM 21", "function": "F0", "on": true}),
+    )
+    .await;
+    let op = structured(&call(&client, "get_operation", json!({})).await).clone();
+    let loco = &op["locos"][0];
+    assert_eq!(loco["name"], json!("MM 21"));
+    assert_eq!(loco["speed_percent"], json!(40.0));
+    assert_eq!(loco["functions"][0]["number"], json!(0));
+    assert_eq!(loco["functions"][0]["on"], json!(true));
+
+    let r = call(
+        &client,
+        "set_switch",
+        json!({"piece": t_id, "position": "diverging"}),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    let op = wait_for(&client, "turnout", |v| {
+        v["switches"][0]["position"] == json!("diverging")
+    })
+    .await;
+    let seq = op["log"].as_array().unwrap().last().unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    let bad = call(&client, "set_switch", json!({"piece": t_id, "position": "left"})).await;
+    assert!(text(&bad).contains("straight, diverging"), "{}", text(&bad));
+
+    // Emergency stop: power off, the loco stands.
+    call(&client, "emergency_stop", json!({})).await;
+    let op = wait_for(&client, "stop", |v| v["power"] == json!("off")).await;
+    assert_eq!(op["locos"][0]["speed_percent"], json!(0.0));
+    let newer = structured(&call(&client, "get_operation", json!({"log_since": seq})).await).clone();
+    assert!(
+        newer["log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["seq"].as_u64().unwrap() > seq)
+    );
+    assert!(newer["log"].to_string().contains("Emergency stop"));
+
+    call(&client, "stop_operating", json!({})).await;
+    let op = structured(&call(&client, "get_operation", json!({})).await).clone();
+    assert_eq!(op["operating"], json!(false));
     client.cancel().await.ok();
 }
 

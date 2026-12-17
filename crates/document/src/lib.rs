@@ -7,14 +7,17 @@
 
 mod views;
 
+pub use railcraft_core::switches::{
+    AccessoryProtocol, DEFAULT_SWITCH_TIME_MS, Port, SwitchControl, SwitchPosition,
+};
 pub use railcraft_core::{BenchPartKind, TrackSupport};
 pub use views::*;
 
 use railcraft_catalog::{CatalogPiece, Category, TrackSystem, builtin_systems};
 use railcraft_core::{
-    Benchwork, BlockId, Color, HeightConflict, HeightReport, LayerId, LayerKind, Layout, PieceGeometry,
-    PieceId, PlacedPiece, Pose, Segment, ShapeId, Slips, attach_piece, autoconnect, benchwork, flip_piece,
-    heights, joined_to, snap::free_connectors,
+    AreaId, Benchwork, BlockId, Color, HeightConflict, HeightReport, LayerId, LayerKind, Layout,
+    PieceGeometry, PieceId, PlacedPiece, Pose, Segment, ShapeId, Slips, attach_piece, autoconnect, benchwork,
+    flip_piece, heights, joined_to, snap::free_connectors,
 };
 use railcraft_fileformat::{DesignFile, FileError};
 pub use railcraft_model::export::ModelFormat;
@@ -41,6 +44,10 @@ pub enum OpError {
     UnknownLayer(u64),
     #[error("no block with id {0}; get_layout lists the blocks")]
     UnknownBlock(u64),
+    #[error("no area with id {0}; get_layout lists the areas")]
+    UnknownArea(u64),
+    #[error("{0}")]
+    NameTaken(String),
     #[error("no shape with id {0}; get_layout lists the shapes")]
     UnknownShape(u64),
     #[error(
@@ -105,6 +112,8 @@ pub enum OpError {
     NotOpenEnd { piece: u64, connector: usize },
     #[error("no pieces given")]
     NoPieces,
+    #[error("piece {piece}: {message}")]
+    Switch { piece: u64, message: String },
     #[error("invalid shape: {0}")]
     InvalidShape(String),
     #[error("invalid benchwork setting: {0}")]
@@ -123,6 +132,9 @@ pub struct Document {
     path: Option<PathBuf>,
     dirty: bool,
     revision: u64,
+    /// Counts layouts opened or started (from the window or an agent), so
+    /// a front end knows when to fit the view to a new plan.
+    loaded: u64,
     report: HeightReport,
     bench: Benchwork,
 }
@@ -158,6 +170,7 @@ impl Document {
             path: None,
             dirty: false,
             revision: 0,
+            loaded: 0,
             report,
             bench: Benchwork::default(),
         };
@@ -172,6 +185,11 @@ impl Document {
     /// Increases with every change, so front ends can tell when to redraw.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Changes each time a layout is opened or a new one started.
+    pub fn loaded(&self) -> u64 {
+        self.loaded
     }
 
     pub fn layout(&self) -> &Layout {
@@ -377,6 +395,7 @@ impl Document {
             unsaved_changes: self.dirty,
             layers: l.draw_order().into_iter().map(|x| self.layer_view(x)).collect(),
             blocks: l.blocks.iter().map(|b| self.block_view(b.id)).collect(),
+            areas: l.areas.iter().map(|a| self.area_view(a.id)).collect(),
             pieces: l.pieces.iter().map(|p| self.view(p)).collect(),
             open_ends: free_connectors(l)
                 .into_iter()
@@ -430,6 +449,16 @@ impl Document {
             height_mm: p.height,
             grade_percent: round(self.report.grades.get(&p.id).copied().unwrap_or(0.0)),
             support: p.support,
+            switch: {
+                let positions = railcraft_core::switches::positions(&p.geometry);
+                (!positions.is_empty()).then(|| SwitchView {
+                    addresses_needed: railcraft_core::switches::addresses_needed(positions.len()),
+                    positions: positions.into_iter().map(|p| p.name).collect(),
+                    control: p.switch.clone(),
+                    name: p.label.clone(),
+                    area: p.area.map(|a| a.0),
+                })
+            },
             connectors: p
                 .world_connectors()
                 .iter()
@@ -469,6 +498,31 @@ impl Document {
         }
     }
 
+    pub fn area_view(&self, id: AreaId) -> AreaView {
+        let a = self.layout.area(id);
+        let mut switches: Vec<PieceId> = self
+            .layout
+            .pieces
+            .iter()
+            .filter(|p| p.area == Some(id))
+            .map(|p| p.id)
+            .collect();
+        railcraft_core::areas::sort_by_placement(&self.layout, &mut switches);
+        AreaView {
+            id: id.0,
+            name: a.map(|a| a.name.clone()).unwrap_or_default(),
+            code: a.map(|a| a.code.clone()).unwrap_or_default(),
+            switches: switches.into_iter().map(|p| p.0).collect(),
+            blocks: self
+                .layout
+                .blocks
+                .iter()
+                .filter(|b| b.area == Some(id))
+                .map(|b| b.id.0)
+                .collect(),
+        }
+    }
+
     pub fn block_view(&self, id: BlockId) -> BlockView {
         let b = self.layout.block(id);
         let pieces: Vec<&PlacedPiece> = self.layout.block_pieces(id).collect();
@@ -478,6 +532,7 @@ impl Document {
             color: b.map(|b| b.color.hex()).unwrap_or_default(),
             pieces: pieces.iter().map(|p| p.id.0).collect(),
             length_mm: round(pieces.iter().map(|p| p.main_length()).sum()),
+            area: b.and_then(|b| b.area).map(|a| a.0),
         }
     }
 
@@ -1602,6 +1657,9 @@ impl Document {
 
     pub fn update_block(&mut self, id: u64, changes: &BlockChanges) -> Result<BlockView, OpError> {
         let color = changes.color.as_deref().map(parse_color).transpose()?;
+        if let Some(a) = changes.area.filter(|a| *a != 0) {
+            self.layout.area(AreaId(a)).ok_or(OpError::UnknownArea(a))?;
+        }
         let block = self
             .layout
             .block_mut(BlockId(id))
@@ -1611,6 +1669,9 @@ impl Document {
         }
         if let Some(c) = color {
             block.color = c;
+        }
+        if let Some(a) = changes.area {
+            block.area = (a != 0).then_some(AreaId(a));
         }
         self.changed();
         Ok(self.block_view(BlockId(id)))
@@ -1660,6 +1721,201 @@ impl Document {
         }
         self.changed();
         Ok(())
+    }
+
+    /// Set how a turnout or slip is switched (decoder address(es), outputs,
+    /// switching time), or `None` to remove it.
+    pub fn set_switch_control(&mut self, id: u64, control: Option<SwitchControl>) -> Result<(), OpError> {
+        let piece = self.editable_piece(id)?;
+        let positions = railcraft_core::switches::positions(&piece.geometry).len();
+        if positions == 0 {
+            return Err(OpError::Switch {
+                piece: id,
+                message: "this piece doesn't switch; only turnouts and slips have decoder addresses".into(),
+            });
+        }
+        if let Some(c) = &control {
+            railcraft_core::switches::check(c, positions)
+                .map_err(|message| OpError::Switch { piece: id, message })?;
+        }
+        self.layout.piece_mut(PieceId(id)).expect("checked").switch = control;
+        self.changed();
+        Ok(())
+    }
+
+    // --- Areas and turnout names ---------------------------------------------------
+
+    /// A new area (station, shadow station…). The code, for turnout names,
+    /// is made from the name when not given.
+    pub fn create_area(&mut self, name: &str, code: Option<&str>) -> Result<AreaView, OpError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(OpError::NameTaken("an area needs a name".into()));
+        }
+        if self
+            .layout
+            .areas
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(name))
+        {
+            return Err(OpError::NameTaken(format!("there is already an area '{name}'")));
+        }
+        let taken: Vec<String> = self.layout.areas.iter().map(|a| a.code.clone()).collect();
+        let code = match code.map(str::trim).filter(|c| !c.is_empty()) {
+            Some(c) if taken.iter().any(|t| t.eq_ignore_ascii_case(c)) => {
+                return Err(OpError::NameTaken(format!("another area has code '{c}'")));
+            }
+            Some(c) => c.to_owned(),
+            None => railcraft_core::areas::unique_code(&railcraft_core::areas::code_for(name), &taken),
+        };
+        let id = self.layout.add_area(name, code);
+        self.changed();
+        Ok(self.area_view(id))
+    }
+
+    /// Rename an area or change its code (turnout names stay as they are;
+    /// name them again to follow the new code).
+    pub fn update_area(
+        &mut self,
+        id: u64,
+        name: Option<&str>,
+        code: Option<&str>,
+    ) -> Result<AreaView, OpError> {
+        let aid = AreaId(id);
+        self.layout.area(aid).ok_or(OpError::UnknownArea(id))?;
+        let others = || self.layout.areas.iter().filter(move |a| a.id != aid);
+        if let Some(n) = name
+            && others().any(|a| a.name.eq_ignore_ascii_case(n.trim()))
+        {
+            return Err(OpError::NameTaken(format!(
+                "there is already an area '{}'",
+                n.trim()
+            )));
+        }
+        if let Some(c) = code
+            && others().any(|a| a.code.eq_ignore_ascii_case(c.trim()))
+        {
+            return Err(OpError::NameTaken(format!(
+                "another area has code '{}'",
+                c.trim()
+            )));
+        }
+        let area = self.layout.area_mut(aid).expect("checked");
+        if let Some(n) = name.map(str::trim).filter(|n| !n.is_empty()) {
+            area.name = n.to_owned();
+        }
+        if let Some(c) = code.map(str::trim).filter(|c| !c.is_empty()) {
+            area.code = c.to_owned();
+        }
+        self.changed();
+        Ok(self.area_view(aid))
+    }
+
+    /// Delete an area; its turnouts stay, outside any area.
+    pub fn delete_area(&mut self, id: u64) -> Result<(), OpError> {
+        let aid = AreaId(id);
+        self.layout.area(aid).ok_or(OpError::UnknownArea(id))?;
+        for p in self.layout.pieces.iter_mut().filter(|p| p.area == Some(aid)) {
+            p.area = None;
+        }
+        for b in self.layout.blocks.iter_mut().filter(|b| b.area == Some(aid)) {
+            b.area = None;
+        }
+        self.layout.areas.retain(|a| a.id != aid);
+        self.changed();
+        Ok(())
+    }
+
+    /// Name a turnout or slip, or put it in an area.
+    pub fn update_switch(&mut self, id: u64, changes: &SwitchChanges) -> Result<PieceView, OpError> {
+        let piece = self.placed(id)?;
+        if railcraft_core::switches::positions(&piece.geometry).is_empty() {
+            return Err(OpError::Switch {
+                piece: id,
+                message: "this piece doesn't switch; only turnouts and slips get names and areas".into(),
+            });
+        }
+        let name = changes.name.as_deref().map(str::trim);
+        if let Some(n) = name.filter(|n| !n.is_empty())
+            && let Some(other) = self
+                .layout
+                .pieces
+                .iter()
+                .find(|p| p.id.0 != id && p.label.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(n)))
+        {
+            return Err(OpError::NameTaken(format!(
+                "turnout {} is already called '{n}'",
+                other.id.0
+            )));
+        }
+        let area = match changes.area {
+            None => None,
+            Some(0) => Some(None),
+            Some(a) => {
+                self.layout.area(AreaId(a)).ok_or(OpError::UnknownArea(a))?;
+                Some(Some(AreaId(a)))
+            }
+        };
+        let p = self.layout.piece_mut(PieceId(id)).expect("checked");
+        if let Some(n) = name {
+            p.label = (!n.is_empty()).then(|| n.to_owned());
+        }
+        if let Some(a) = area {
+            p.area = a;
+        }
+        self.changed();
+        self.piece_view(id)
+    }
+
+    /// Group turnouts into areas worked out from the track: turnouts joined
+    /// outside blocks form a throat, throats sharing two or more blocks are
+    /// one station, named after its tracks. Turnouts already in an area
+    /// stay there unless `replace`. Returns the areas that got turnouts.
+    pub fn group_switches(&mut self, replace: bool) -> Vec<AreaView> {
+        let suggestions = railcraft_core::areas::suggest_areas(&self.layout);
+        let mut touched = Vec::new();
+        for s in suggestions {
+            let free: Vec<PieceId> = s
+                .switches
+                .iter()
+                .copied()
+                .filter(|&p| replace || self.layout.piece(p).is_some_and(|p| p.area.is_none()))
+                .collect();
+            if free.is_empty() {
+                continue;
+            }
+            let id = match self.layout.areas.iter().find(|a| a.name == s.name) {
+                Some(a) => a.id,
+                None => self.layout.add_area(s.name, s.code),
+            };
+            for p in free {
+                self.layout.piece_mut(p).expect("suggested").area = Some(id);
+            }
+            touched.push(id);
+        }
+        if !touched.is_empty() {
+            self.changed();
+        }
+        touched.into_iter().map(|a| self.area_view(a)).collect()
+    }
+
+    /// Name turnouts by area code and number, left to right ("SS1-1",
+    /// "SS1-2"; "W1" outside an area). Named turnouts keep their name
+    /// unless `overwrite`. Returns (piece, new name) for each change.
+    pub fn name_switches(&mut self, overwrite: bool) -> Vec<(u64, String)> {
+        let names = railcraft_core::areas::suggest_switch_names(&self.layout, overwrite);
+        for (id, name) in &names {
+            self.layout.piece_mut(*id).expect("suggested").label = Some(name.clone());
+        }
+        if !names.is_empty() {
+            self.changed();
+        }
+        names.into_iter().map(|(id, n)| (id.0, n)).collect()
+    }
+
+    /// The positions a turnout or slip can be in (empty for other track).
+    pub fn switch_positions(&self, id: u64) -> Result<Vec<SwitchPosition>, OpError> {
+        Ok(railcraft_core::switches::positions(&self.placed(id)?.geometry))
     }
 
     // --- Shapes --------------------------------------------------------------------
@@ -1754,6 +2010,7 @@ impl Document {
         self.layout = Layout::new(name);
         self.path = None;
         self.dirty = false;
+        self.loaded += 1;
         self.touched();
     }
 
@@ -1872,6 +2129,7 @@ impl Document {
         self.layout = file.layout;
         self.path = Some(path.to_path_buf());
         self.dirty = false;
+        self.loaded += 1;
         self.touched();
         Ok(self.layout_view())
     }

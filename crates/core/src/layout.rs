@@ -14,6 +14,19 @@ pub struct BlockId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ShapeId(pub u64);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AreaId(pub u64);
+
+/// A part of the layout: a station, a shadow station, a junction. Turnouts
+/// are grouped by area, and their names start with its code.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Area {
+    pub id: AreaId,
+    pub name: String,
+    /// Short code used in turnout names, e.g. "SS1" for Shadow station 1.
+    pub code: String,
+}
+
 /// An sRGB colour, stored in files as "#rrggbb".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Color(pub [u8; 3]);
@@ -103,6 +116,9 @@ pub struct Block {
     pub id: BlockId,
     pub name: String,
     pub color: Color,
+    /// The part of the layout it belongs to: a station, the line…
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<AreaId>,
 }
 
 /// A track piece placed on the layout.
@@ -125,6 +141,15 @@ pub struct PlacedPiece {
     /// (a bridge or viaduct).
     #[serde(default, skip_serializing_if = "TrackSupport::is_default")]
     pub support: TrackSupport,
+    /// How a turnout or slip is switched: decoder address(es) and outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<crate::switches::SwitchControl>,
+    /// A logical name, for turnouts and slips: "SS1-3".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The part of the layout it belongs to (turnouts and slips).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<AreaId>,
 }
 
 /// What carries a piece of track.
@@ -322,6 +347,9 @@ pub struct Layout {
     pub layers: Vec<Layer>,
     #[serde(default)]
     pub blocks: Vec<Block>,
+    /// Parts of the layout turnouts are grouped by.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub areas: Vec<Area>,
     #[serde(default)]
     pub shapes: Vec<Shape>,
     #[serde(default)]
@@ -472,6 +500,9 @@ impl Layout {
             block: None,
             height: None,
             support: TrackSupport::Benchwork,
+            switch: None,
+            label: None,
+            area: None,
         });
         id
     }
@@ -613,8 +644,27 @@ impl Layout {
             id,
             name: name.into(),
             color,
+            area: None,
         });
         id
+    }
+
+    pub fn add_area(&mut self, name: impl Into<String>, code: impl Into<String>) -> AreaId {
+        let id = AreaId(self.next());
+        self.areas.push(Area {
+            id,
+            name: name.into(),
+            code: code.into(),
+        });
+        id
+    }
+
+    pub fn area(&self, id: AreaId) -> Option<&Area> {
+        self.areas.iter().find(|a| a.id == id)
+    }
+
+    pub fn area_mut(&mut self, id: AreaId) -> Option<&mut Area> {
+        self.areas.iter_mut().find(|a| a.id == id)
     }
 
     pub fn block(&self, id: BlockId) -> Option<&Block> {

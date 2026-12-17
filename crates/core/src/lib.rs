@@ -3,12 +3,15 @@
 //! This crate has no UI dependency so the geometry can be unit tested
 //! and shared by the designer, the 3D view and the controller.
 
+pub mod areas;
 pub mod autoconnect;
 pub mod benchwork;
 pub mod geometry;
 pub mod heights;
 pub mod layout;
 pub mod snap;
+pub mod switches;
+pub mod track;
 
 pub use glam;
 
@@ -20,7 +23,8 @@ pub use benchwork::{
 pub use geometry::{Connector, PieceGeometry, Pose, Segment, Slips, TrackPath};
 pub use heights::{HeightConflict, HeightReport};
 pub use layout::{
-    Block, BlockId, Color, HeightRules, Layer, LayerId, LayerKind, Layout, PieceId, PlacedPiece, Shape,
-    ShapeId, ShapeKind, TrackSupport,
+    Area, AreaId, Block, BlockId, Color, HeightRules, Layer, LayerId, LayerKind, Layout, PieceId,
+    PlacedPiece, Shape, ShapeId, ShapeKind, TrackSupport,
 };
 pub use snap::{SnapCandidate, attach_piece, find_snap, flip_piece, joined_to, pose_for_connection};
+pub use switches::{AccessoryProtocol, Port, SwitchControl, SwitchPosition};
