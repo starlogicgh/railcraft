@@ -28,7 +28,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: |
           version=$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
@@ -42,7 +42,7 @@ jobs:
     if: ${{ !failure() && !cancelled() }}
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
@@ -63,7 +63,7 @@ jobs:
           lipo -info target/universal-apple-darwin/release/*
       - name: Package
         run: cargo packager --release --target universal-apple-darwin --formats dmg
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-installers
           path: target/universal-apple-darwin/release/*.dmg
@@ -75,14 +75,14 @@ jobs:
     if: ${{ !failure() && !cancelled() }}
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked --version "$env:PACKAGER_VERSION"
       - name: Package
         run: cargo packager --release --formats nsis
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-installers
           path: target/release/*-setup.exe
@@ -94,11 +94,11 @@ jobs:
     needs: [macos, windows]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: installers
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           draft: true
           files: installers/*
