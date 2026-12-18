@@ -1,7 +1,7 @@
 # RailCraft controller (design proposal)
 
-Status: **proposal, mostly agreed**. Nothing is built yet beyond placeholder
-types in `crates/control` and `crates/protocols`. Decisions so far:
+Status: **being built**: Operate mode runs on the simulator, and the Märklin
+CAN driver for the real layout is built but not yet tried on hardware. Decisions so far:
 
 - **Command station: Märklin Mobile Station 2 with a Gleisbox.** The Gleisbox
   has no network or USB port for a PC; the PC reaches its CAN bus through a
@@ -470,12 +470,50 @@ happy.
    then test with your hardware, so nothing on the real layout moves until the
    logic is proven.
 
-## Still open
+## The real layout: Märklin CAN (built, not yet tried on hardware)
 
-- **The PC link to the Gleisbox**: which bridge (Raspberry Pi with a CAN
-  board and can2lan, an ESP32 CANguru bridge, a Pico WiFi hub, or a CAN-USB
-  adapter), and the feedback modules on the bus. Not needed for phase 1, which
-  runs on the simulator.
+The layout's Gleisbox has an **SRSEII** (Gerhard Bertelsmann's board with
+an Onion Omega2+ inside the Gleisbox). It runs `can2lan`, which puts the
+Gleisbox's CAN bus on the network with Märklin's CS2 protocol, and it has
+a CAN–s88 converter, so the Rosoft S88sd16-n modules plug straight into
+the Gleisbox. Its usual network name is `modellbahn`.
+
+- `railcraft-protocols::marklin`: the driver (`MarklinCan`), over TCP
+  (port 15731) or UDP (to 15731, from 15730). Track power and emergency
+  stop, loco speed (0–1000), direction and functions for MM, DCC and mfx
+  (UIDs 0x0000+, 0xC000+, 0x4000+SID), accessories (MM 0x3000+, DCC
+  0x3800+; position 1 green/straight, 0 red/diverging), s88 events.
+  Changes made on the Mobile Station come back as events; the station's
+  echo of RailCraft's own commands does not.
+- s88 contacts are numbered on over the modules, 16 each: contact 21 is
+  module 2, contact 5.
+- `probe` lists the devices on the bus (Gleisbox, Mobile Station 2…);
+  `discover` sends a ping broadcast and tries `modellbahn`.
+- `FakeGleisbox`: a pretend SRSEII on this computer for the tests.
+- The layout keeps its command station (`station`: host, TCP or UDP) and
+  each block its feedback contact (design format 9).
+- The controller maps contacts to blocks. A block counts as free only
+  after its contact has reported free for 0.8 s, because dirty wheels make
+  contacts flicker. Occupancy where no train is expected stops everything.
+- Operate mode: "Märklin CAN (network)" with Address, TCP/UDP, Find and
+  Test connection; occupied contacts are listed with their block. Blocks
+  pane: an s88 field per block ("2/5" or "21").
+- MCP: `set_command_station`, `test_command_station`,
+  `find_command_stations`, `start_operating` with `marklin_can`, and
+  `update_block` with `feedback`.
+
+To try on the real layout, step by step:
+
+1. Computer on the layout network; Operate → Märklin CAN → Find, or type
+   `modellbahn` and press Test connection: it should list the Gleisbox and
+   the Mobile Station 2.
+2. Connect, power on and off, then one loco slowly, then one turnout.
+3. Put a loco on a contact track and note the contact the panel lists;
+   set it on the block. Then trains on blocks.
+
+Still open: reading the occupancy of all contacts at start (the driver
+only hears changes), and whether the SRSEII's converter numbers contacts
+the same way (check with step 3).
 
 ## References
 

@@ -8,7 +8,29 @@ use railcraft_control::{
     LocoView, LogKind, OperationView, Power, Refusal, Request, StationChoice, TrainState,
 };
 use railcraft_core::glam::DVec2;
-use railcraft_document::Document;
+use railcraft_document::{Document, NetTransport, StationSettings};
+use railcraft_protocols::marklin::{self, BusMember, FoundStation};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Looking for or testing a network command station: runs on its own
+/// thread, the panel shows how it went.
+#[derive(Default)]
+pub(crate) enum StationCheck {
+    #[default]
+    Idle,
+    Running(&'static str),
+    Found(Result<Vec<FoundStation>, String>),
+    Tested {
+        host: String,
+        result: Result<Vec<BusMember>, String>,
+    },
+}
+
+pub(crate) type SharedCheck = Arc<Mutex<StationCheck>>;
+
+/// How long devices get to answer.
+const ANSWER_TIME: Duration = Duration::from_millis(1500);
 
 /// What is being put on the layout, where and how.
 #[derive(Default)]
@@ -37,6 +59,33 @@ pub(crate) fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(10.0);
     ui.label(RichText::new(title).strong().size(13.0));
     ui.add_space(4.0);
+}
+
+/// Contacts the command station reports occupied, and their blocks: to
+/// find out which contact is which on the real layout.
+fn feedback_section(ui: &mut egui::Ui, doc: &Document, view: &OperationView) {
+    if view.feedback.is_empty() {
+        return;
+    }
+    section(ui, "Feedback contacts");
+    let occupied: Vec<_> = view.feedback.iter().filter(|f| f.occupied).collect();
+    if occupied.is_empty() {
+        ui.label(weak("All contacts report free."));
+    }
+    for f in occupied {
+        let block = doc.layout().blocks.iter().find(|b| {
+            b.feedback
+                .is_some_and(|c| c.module == f.module && c.contact == f.contact)
+        });
+        let text = match block {
+            Some(b) => format!("s88 {}/{} · {}", f.module, f.contact, b.name),
+            None => format!(
+                "s88 {}/{} · no block (set it in the Blocks pane)",
+                f.module, f.contact
+            ),
+        };
+        ui.label(text);
+    }
 }
 
 /// A wide button in a solid colour, with white text.
@@ -91,7 +140,7 @@ impl RailCraftApp {
         }
     }
 
-    pub(crate) fn operate_panel(&mut self, ui: &mut egui::Ui, doc: &Document) {
+    pub(crate) fn operate_panel(&mut self, ui: &mut egui::Ui, doc: &mut Document) {
         let view = self.op.view(0);
         if !view.operating {
             self.pick = None;
@@ -103,24 +152,24 @@ impl RailCraftApp {
                     self.station_section(ui, doc, &view);
                     if view.operating {
                         self.power_section(ui, &view);
+                        feedback_section(ui, doc, &view);
                         log_section(ui, &view);
                     }
                 });
             });
     }
 
-    fn station_section(&mut self, ui: &mut egui::Ui, doc: &Document, view: &OperationView) {
+    fn station_section(&mut self, ui: &mut egui::Ui, doc: &mut Document, view: &OperationView) {
         section(ui, "Command station");
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!view.operating, |ui| {
                 egui::ComboBox::from_id_salt("station")
                     .selected_text(self.station.label())
-                    .width(140.0)
+                    .width(170.0)
                     .show_ui(ui, |ui| {
                         for s in StationChoice::ALL {
                             ui.selectable_value(&mut self.station, s, s.label());
                         }
-                        ui.add_enabled(false, egui::Button::new("Märklin CAN (coming)"));
                     });
             });
             if view.operating {
@@ -132,6 +181,9 @@ impl RailCraftApp {
                 self.message = None;
             }
         });
+        if self.station == StationChoice::MarklinCan {
+            self.network_station(ui, doc, view.operating);
+        }
         let status = match (&view.connected_to, view.operating) {
             (Some(name), _) => RichText::new(format!("Connected to {name}")).color(theme::ok()),
             (None, true) => RichText::new("Connecting…").color(theme::warn()),
@@ -141,6 +193,167 @@ impl RailCraftApp {
         if doc.path().is_none() && view.operating {
             ui.label(weak("Save the layout to remember turnout positions."));
         }
+    }
+
+    /// Address, transport, Find and Test for a Märklin command station.
+    fn network_station(&mut self, ui: &mut egui::Ui, doc: &mut Document, operating: bool) {
+        let settings = doc.command_station();
+        ui.add_enabled_ui(!operating, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Address");
+                if let Some(host) =
+                    crate::panels::text_field(ui, "station_host", &settings.host, "modellbahn", 120.0)
+                {
+                    doc.set_command_station(Some(&host), None);
+                }
+                let mut transport = settings.transport;
+                egui::ComboBox::from_id_salt("transport")
+                    .selected_text(match transport {
+                        NetTransport::Tcp => "TCP",
+                        NetTransport::Udp => "UDP",
+                    })
+                    .width(60.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut transport, NetTransport::Tcp, "TCP");
+                        ui.selectable_value(&mut transport, NetTransport::Udp, "UDP");
+                    });
+                if transport != settings.transport {
+                    doc.set_command_station(None, Some(transport));
+                }
+            });
+        });
+
+        let running = matches!(*self.check(), StationCheck::Running(_));
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                if ui
+                    .button("Find")
+                    .on_hover_text("Look for Märklin command stations on the network")
+                    .clicked()
+                {
+                    self.run_check(
+                        ui.ctx(),
+                        "Looking on the network…",
+                        |_| {
+                            StationCheck::Found(
+                                marklin::discover(marklin::UDP_LISTEN_PORT, ANSWER_TIME)
+                                    .map_err(|e| e.to_string()),
+                            )
+                        },
+                        settings.clone(),
+                    );
+                }
+                if ui
+                    .add_enabled(
+                        !operating || settings.transport == NetTransport::Tcp,
+                        egui::Button::new("Test connection"),
+                    )
+                    .on_hover_text("Connect and list the devices on the bus; changes nothing")
+                    .clicked()
+                {
+                    self.run_check(
+                        ui.ctx(),
+                        "Testing the connection…",
+                        |s| StationCheck::Tested {
+                            host: s.host.clone(),
+                            result: marklin::probe(s, marklin::UDP_LISTEN_PORT, ANSWER_TIME)
+                                .map_err(|e| e.to_string()),
+                        },
+                        settings.clone(),
+                    );
+                }
+            });
+        });
+
+        let mut use_found: Option<StationSettings> = None;
+        match &*self.check() {
+            StationCheck::Idle => {}
+            StationCheck::Running(what) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(weak(*what));
+                });
+            }
+            StationCheck::Found(Err(e)) => {
+                ui.label(RichText::new(format!("Couldn't look: {e}")).color(theme::error()));
+            }
+            StationCheck::Found(Ok(found)) if found.is_empty() => {
+                ui.label(
+                    RichText::new(
+                        "No Märklin command station answered. Is this computer on the layout's network?",
+                    )
+                    .color(theme::warn()),
+                );
+            }
+            StationCheck::Found(Ok(found)) => {
+                for f in found {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&f.host).strong());
+                        ui.label(weak(
+                            f.members
+                                .iter()
+                                .map(|m| m.kind.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        ));
+                        if !operating && ui.small_button("Use").clicked() {
+                            use_found = Some(StationSettings {
+                                host: f.host.clone(),
+                                transport: f.transport,
+                            });
+                        }
+                    });
+                }
+            }
+            StationCheck::Tested { host, result: Err(e) } => {
+                ui.label(RichText::new(format!("{host}: {e}")).color(theme::error()));
+            }
+            StationCheck::Tested {
+                host,
+                result: Ok(members),
+            } if members.is_empty() => {
+                ui.label(
+                    RichText::new(format!(
+                        "Connected to {host}, but no Märklin device answered. Is the Gleisbox switched on?"
+                    ))
+                    .color(theme::warn()),
+                );
+            }
+            StationCheck::Tested {
+                host,
+                result: Ok(members),
+            } => {
+                ui.label(RichText::new(format!("{host} answers:")).color(theme::ok()));
+                for m in members {
+                    ui.label(format!("  {}  ·  version {}  ·  {}", m.kind, m.version, m.uid));
+                }
+            }
+        }
+        if let Some(s) = use_found {
+            doc.set_command_station(Some(&s.host), Some(s.transport));
+            *self.check() = StationCheck::Idle;
+        }
+    }
+
+    fn check(&self) -> std::sync::MutexGuard<'_, StationCheck> {
+        self.station_check.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn run_check(
+        &self,
+        ctx: &egui::Context,
+        what: &'static str,
+        work: impl FnOnce(&StationSettings) -> StationCheck + Send + 'static,
+        settings: StationSettings,
+    ) {
+        *self.check() = StationCheck::Running(what);
+        let shared = self.station_check.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = work(&settings);
+            *shared.lock().unwrap_or_else(|e| e.into_inner()) = result;
+            ctx.request_repaint();
+        });
     }
 
     fn power_section(&mut self, ui: &mut egui::Ui, view: &OperationView) {

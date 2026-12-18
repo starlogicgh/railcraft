@@ -35,6 +35,7 @@ railcraft-catalog.workspace = true
 railcraft-control.workspace = true
 railcraft-roster.workspace = true
 railcraft-document.workspace = true
+railcraft-protocols.workspace = true
 railcraft-mcp.workspace = true
 railcraft-ui.workspace = true
 eframe.workspace = true

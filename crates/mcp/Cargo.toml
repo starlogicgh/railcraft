@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 railcraft-control.workspace = true
 railcraft-document.workspace = true
+railcraft-protocols.workspace = true
 railcraft-roster.workspace = true
 ureq.workspace = true
 rmcp.workspace = true

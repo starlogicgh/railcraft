@@ -104,6 +104,9 @@ async fn agent_builds_a_siding() {
         "update_board",
         "delete_board",
         "export_model",
+        "set_command_station",
+        "test_command_station",
+        "find_command_stations",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}: {names:?}");
     }
@@ -1402,4 +1405,101 @@ async fn agent_builds_a_module_board_by_board() {
     let again = structured(&call(&client, "generate_again", json!({"module": id})).await).clone();
     assert_eq!((again.get("by_hand"), again.get("boards")), (None, None));
     assert_eq!(bench().await["cut_list"], generated["cut_list"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_connects_to_a_marklin_gleisbox_and_reads_s88_contacts() {
+    use railcraft_protocols::marklin::{FakeGleisbox, frame::cmd};
+    use railcraft_protocols::{NetTransport, marklin::Frame};
+    let fake = FakeGleisbox::start(NetTransport::Tcp).unwrap();
+    let client = connect(Document::new().shared()).await;
+
+    let s = call(
+        &client,
+        "add_piece",
+        json!({"system": "marklin-c", "article": "24188"}),
+    )
+    .await;
+    let piece = structured(&s)["id"].as_u64().unwrap();
+    let b = call(
+        &client,
+        "create_block",
+        json!({"name": "Siding", "pieces": [piece]}),
+    )
+    .await;
+    let block = structured(&b)["id"].as_u64().unwrap();
+    let b = call(
+        &client,
+        "update_block",
+        json!({"block": block, "feedback": {"module": 2, "contact": 5}}),
+    )
+    .await;
+    assert_eq!(structured(&b)["feedback"], json!({"module": 2, "contact": 5}));
+    let b2 = call(&client, "create_block", json!({"name": "Other", "pieces": []})).await;
+    if b2.is_error != Some(true) {
+        let other = structured(&b2)["id"].as_u64().unwrap();
+        let r = call(
+            &client,
+            "update_block",
+            json!({"block": other, "feedback": {"module": 2, "contact": 5}}),
+        )
+        .await;
+        assert!(text(&r).contains("already reports block"), "{}", text(&r));
+    }
+
+    // Unset, the station is the SRSEII's usual name.
+    let r = call(&client, "set_command_station", json!({})).await;
+    assert_eq!(structured(&r)["host"], json!("modellbahn"));
+    let host = fake.settings().host;
+    let r = call(
+        &client,
+        "set_command_station",
+        json!({"host": host, "transport": "tcp"}),
+    )
+    .await;
+    assert_eq!(structured(&r)["host"], json!(host));
+
+    let r = call(&client, "test_command_station", json!({})).await;
+    let kinds: Vec<String> = structured(&r)["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, ["Gleisbox", "Mobile Station 2"]);
+
+    let r = call(&client, "start_operating", json!({"station": "marklin_can"})).await;
+    assert!(text(&r).contains("Connecting to 127.0.0.1"), "{}", text(&r));
+    wait_for(&client, "connection", |v| {
+        v["connected_to"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("Märklin CAN"))
+    })
+    .await;
+    call(&client, "set_power", json!({"on": true})).await;
+    wait_for(&client, "power on", |v| v["power"] == json!("on")).await;
+    assert_eq!(fake.power(), Some(true));
+
+    // Something on the siding where no train is: everything stops.
+    fake.report_contact(2, 5, true);
+    let op = wait_for(&client, "occupied", |v| v["blocks"][0]["occupied"] == json!(true)).await;
+    assert_eq!(
+        op["feedback"][0],
+        json!({"module": 2, "contact": 5, "occupied": true})
+    );
+    wait_for(&client, "emergency stop", |v| v["power"] == json!("off")).await;
+    for _ in 0..100 {
+        if fake.power() == Some(false) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let stops = fake
+        .received()
+        .into_iter()
+        .filter(|f: &Frame| f.command == cmd::SYSTEM && !f.response && f.data[4] == 0)
+        .count();
+    assert!(stops >= 1, "a stop went to the Gleisbox");
+    call(&client, "stop_operating", json!({})).await;
+    client.cancel().await.ok();
 }

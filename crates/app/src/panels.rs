@@ -122,6 +122,26 @@ fn tab_strip(ui: &mut egui::Ui, titles: &[&str], current: usize) -> (Option<usiz
 /// A full-width list row. The row's own click area is registered before
 /// its content, so buttons inside the row (eye, lock, swatch, name) sit on
 /// top and get their clicks; clicks elsewhere on the row go to the row.
+/// "2/5" (module 2, contact 5), or a contact number counted over all
+/// modules with 16 contacts each ("21"); empty removes it (module 0).
+fn parse_contact(text: &str) -> Option<railcraft_core::FeedbackContact> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(railcraft_core::FeedbackContact {
+            module: 0,
+            contact: 0,
+        });
+    }
+    let (module, contact) = match text.split_once('/') {
+        Some((m, c)) => (m.trim().parse().ok()?, c.trim().parse().ok()?),
+        None => {
+            let n: u16 = text.parse().ok()?;
+            ((n.checked_sub(1)? / 16) + 1, (n - 1) % 16 + 1)
+        }
+    };
+    (module >= 1 && contact >= 1).then_some(railcraft_core::FeedbackContact { module, contact })
+}
+
 /// A text field that commits when it loses focus (Enter or clicking
 /// away): returns the new text then, if it changed. While it is being
 /// edited the draft is kept, so changes from elsewhere don't overwrite it.
@@ -1890,6 +1910,32 @@ impl RailCraftApp {
                             app.report(r);
                         }));
                     }
+                    let current = b
+                        .feedback
+                        .map(|f| format!("{}/{}", f.module, f.contact))
+                        .unwrap_or_default();
+                    let r = ui
+                        .scope(|ui| text_field(ui, &format!("block_s88_{id}"), &current, "s88", 38.0))
+                        .inner;
+                    if let Some(text) = r {
+                        action = Some(Box::new(move |app, doc| match parse_contact(&text) {
+                            Some(feedback) => {
+                                let r = doc.update_block(
+                                    id,
+                                    &BlockChanges {
+                                        feedback: Some(feedback),
+                                        ..Default::default()
+                                    },
+                                );
+                                app.report(r);
+                            }
+                            None => {
+                                app.message = Some(format!(
+                                    "'{text}' isn't an s88 contact: write module/contact, e.g. 2/5"
+                                ));
+                            }
+                        }));
+                    }
                     if let Some(area) = area_picker(ui, ("block_area", id), b.area, &areas, 90.0) {
                         action = Some(Box::new(move |app, doc| {
                             let r = doc.update_block(
@@ -2461,7 +2507,13 @@ enum LegEdit {
 /// A text field that commits when it loses focus (Enter or clicking
 /// away): returns the new text then, if it changed. While it is being
 /// edited the draft is kept, so changes from elsewhere don't overwrite it.
-fn text_field(ui: &mut egui::Ui, key: &str, current: &str, hint: &str, width: f32) -> Option<String> {
+pub(crate) fn text_field(
+    ui: &mut egui::Ui,
+    key: &str,
+    current: &str,
+    hint: &str,
+    width: f32,
+) -> Option<String> {
     let id = ui.make_persistent_id(("text_field", key));
     let mut draft: String = ui
         .data(|d| d.get_temp::<String>(id))

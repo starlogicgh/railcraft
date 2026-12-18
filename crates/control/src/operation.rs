@@ -10,7 +10,7 @@ use crate::{ControlConfig, ControllerHandle, Placement, Refusal, Request, Spot};
 use railcraft_core::track::End;
 use railcraft_core::{Layout, PieceId};
 use railcraft_fileformat::{OperatingFile, OperatingState};
-use railcraft_protocols::{Direction, LocoAddress, MAX_SPEED, Station};
+use railcraft_protocols::{Direction, LocoAddress, MAX_SPEED, MarklinCan, Station};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -24,20 +24,26 @@ pub enum StationChoice {
     /// layout: to try things without hardware.
     #[default]
     Simulator,
+    /// Märklin CAN over the network (a Central Station, or a Gleisbox
+    /// through a gateway such as the SRSEII), at the address set for the
+    /// layout (`set_command_station`; "modellbahn" over TCP when not set).
+    MarklinCan,
 }
 
 impl StationChoice {
-    pub const ALL: [Self; 1] = [Self::Simulator];
+    pub const ALL: [Self; 2] = [Self::Simulator, Self::MarklinCan];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Simulator => "Simulator",
+            Self::MarklinCan => "Märklin CAN (network)",
         }
     }
 
-    fn open(self, sim: &SharedSim) -> Box<dyn Station> {
+    fn open(self, sim: &SharedSim, layout: &Layout) -> Box<dyn Station> {
         match self {
             Self::Simulator => Box::new(TrackSimulator::new(sim.clone())),
+            Self::MarklinCan => Box::new(MarklinCan::new(layout.station.clone().unwrap_or_default())),
         }
     }
 }
@@ -198,20 +204,27 @@ impl Operation {
         // controller with the first poll.
         let sim = world.shared();
         let blocks = config.blocks.clone();
-        let handle = ControllerHandle::start(config, &saved, station.open(&sim), save, move || notify());
+        let handle =
+            ControllerHandle::start(config, &saved, station.open(&sim, layout), save, move || notify());
         {
             let mut inner = self.inner();
             inner.handle = Some(Arc::new(handle));
             inner.station = Some(station);
-            inner.sim = Some(sim);
+            // Only the simulator moves pretend trains.
+            inner.sim = (station == StationChoice::Simulator).then_some(sim);
             inner.blocks = blocks;
         }
         self.reload_locos();
         (self.notify)();
-        format!(
-            "Operating with the {}. Switch track power on to drive.",
-            station.label().to_lowercase()
-        )
+        match station {
+            StationChoice::Simulator => {
+                "Operating with the simulator. Switch track power on to drive.".into()
+            }
+            StationChoice::MarklinCan => format!(
+                "Connecting to {}. Switch track power on to drive once connected.",
+                layout.station.clone().unwrap_or_default().host
+            ),
+        }
     }
 
     /// Stop operating: track power off, connection closed.

@@ -424,3 +424,66 @@ fn what_locos_do_is_logged_by_name() {
         ]
     );
 }
+
+#[test]
+fn feedback_contacts_report_their_block_and_a_flicker_does_not_free_it() {
+    use railcraft_core::FeedbackContact;
+    let mut s = crate::testing::StationLoop::new();
+    let track2 = s.track2;
+    s.layout
+        .block_mut(railcraft_core::BlockId(track2))
+        .unwrap()
+        .feedback = Some(FeedbackContact {
+        module: 1,
+        contact: 3,
+    });
+    let mut c = Controller::new(ControlConfig::from_layout(&s.layout), &OperatingState::default());
+    c.on_station(StationEvent::Connected { name: "CAN".into() }, T);
+    c.on_station(StationEvent::Power(true), T);
+    let occupied = |c: &Controller| {
+        c.snapshot()
+            .blocks
+            .iter()
+            .find(|b| b.id == track2)
+            .unwrap()
+            .occupied
+    };
+    let contact = |occupied| StationEvent::Feedback {
+        module: 1,
+        contact: 3,
+        occupied,
+    };
+
+    // A contact no block uses changes nothing but the feedback list.
+    c.on_station(
+        StationEvent::Feedback {
+            module: 4,
+            contact: 1,
+            occupied: true,
+        },
+        T,
+    );
+    assert_eq!(c.snapshot().power, crate::Power::On);
+
+    // Something where no train is expected stops everything.
+    c.on_station(contact(true), T);
+    assert!(occupied(&c));
+    assert_eq!(c.snapshot().power, crate::Power::Off, "emergency stop");
+    let log: Vec<String> = c.snapshot().log.iter().map(|e| e.text.clone()).collect();
+    assert!(log.iter().any(|l| l.contains("Station track 2")), "{log:?}");
+
+    // Free for a moment, then occupied again: it stays occupied.
+    let ms = Duration::from_millis;
+    c.on_station(contact(false), ms(1000));
+    c.tick(ms(1500));
+    c.on_station(contact(true), ms(1600));
+    c.tick(ms(3000));
+    assert!(occupied(&c));
+
+    // Free for longer than FREE_AFTER: free.
+    c.on_station(contact(false), ms(4000));
+    c.tick(ms(4500));
+    assert!(occupied(&c), "not yet");
+    c.tick(ms(4000) + FREE_AFTER);
+    assert!(!occupied(&c));
+}

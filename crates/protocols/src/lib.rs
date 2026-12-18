@@ -12,13 +12,16 @@
 
 mod command;
 mod link;
+pub mod marklin;
 mod queue;
 mod simulator;
 
 pub use command::{Command, Direction, LocoAddress, LocoProtocol, MAX_SPEED, StationEvent};
 pub use link::StationLink;
+pub use marklin::{BusMember, FoundStation, MarklinCan};
 pub use queue::CommandQueue;
 pub use railcraft_core::switches::{AccessoryProtocol, Port};
+pub use railcraft_core::{NetTransport, StationSettings};
 pub use simulator::Simulator;
 
 use std::time::Duration;

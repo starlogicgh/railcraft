@@ -30,6 +30,8 @@ impl SwitchConfig {
 pub struct ControlConfig {
     pub switches: BTreeMap<u64, SwitchConfig>,
     pub blocks: crate::blocks::BlockGraph,
+    /// The block each feedback contact (module, contact) reports.
+    pub feedback: BTreeMap<(u16, u16), u64>,
 }
 
 impl ControlConfig {
@@ -57,9 +59,15 @@ impl ControlConfig {
                 })
             })
             .collect();
+        let feedback = layout
+            .blocks
+            .iter()
+            .filter_map(|b| b.feedback.map(|f| ((f.module, f.contact), b.id.0)))
+            .collect();
         Self {
             switches,
             blocks: crate::blocks::BlockGraph::new(layout),
+            feedback,
         }
     }
 }

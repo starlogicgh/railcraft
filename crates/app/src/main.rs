@@ -197,6 +197,8 @@ struct RailCraftApp {
     op: SharedOperation,
     /// The command station picked in the Operate panel.
     station: StationChoice,
+    /// Finding or testing a network command station, in the background.
+    station_check: operate::SharedCheck,
     /// Finding a loco to drive in the Operate panel.
     loco_filter: String,
     /// The loco in the cab: name, collection id or address.
@@ -250,6 +252,7 @@ impl RailCraftApp {
             mode: Mode::Design,
             op,
             station: StationChoice::default(),
+            station_check: Default::default(),
             loco_filter: String::new(),
             cab: None,
             pick: None,
@@ -1451,7 +1454,7 @@ impl eframe::App for RailCraftApp {
                 .default_size(340.0)
                 .size_range(280.0..=520.0)
                 .frame(theme::bar(theme::panel(), Margin::ZERO))
-                .show(ui, |ui| self.operate_panel(ui, &doc));
+                .show(ui, |ui| self.operate_panel(ui, &mut doc));
             egui::Panel::right("trains")
                 .default_size(320.0)
                 .size_range(260.0..=520.0)

@@ -10,9 +10,10 @@ use railcraft_document::{
     AreaView, BenchworkChanges, BenchworkView, BlockChanges, BlockView, BoardChanges, BoardView,
     ConnectResult, ConnectionPlan, DeleteResult, Document, EndRef, HeightRulesView, LayerChanges,
     LayerKindView, LayerView, LayoutView, ModelExport, ModelFormat, ModelGroup, ModuleChanges, ModuleView,
-    OpError, PartLine, PieceInfo, PieceView, Placement, ShapeGeometry, ShapeStyle, ShapeView, SharedDocument,
-    SwitchChanges, SystemInfo, TrackSupport,
+    NetTransport, OpError, PartLine, PieceInfo, PieceView, Placement, ShapeGeometry, ShapeStyle, ShapeView,
+    SharedDocument, StationSettings, SwitchChanges, SystemInfo, TrackSupport,
 };
+use railcraft_protocols::marklin::{self, BusMember, FoundStation};
 use rmcp::{
     Json, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
@@ -84,8 +85,12 @@ to right); create_area, update_area and update_switch set them by hand. set_swit
 a turnout's name. \
 The human user sees every change live in the RailCraft window.
 
-Operating (driving trains): start_operating connects to a command station (simulator for now) \
-and get_operation shows power, turnouts, locos (from the train collection, with their functions) \
+Operating (driving trains): start_operating connects to a command station: the simulator, or \
+marklin_can for the real layout (a Märklin Central Station or a Gleisbox with a CAN gateway such \
+as the SRSEII; set_command_station sets its address, test_command_station lists the devices on \
+its bus, find_command_stations looks on the network). A block's s88 contact (update_block \
+feedback) makes real occupancy show on it. get_operation \
+shows power, turnouts, locos (from the train collection, with their functions) \
 and a log; pass log_since to get only new entries. set_power switches track power; nothing \
 moves while it is off. drive sets a loco's speed in percent (by name, collection id or address \
 like \"MM 21\"); set_function by number or role (horn, headlights); set_switch sets a turnout \
@@ -340,8 +345,33 @@ pub struct SetSwitchParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct StartOperatingParams {
-    /// simulator (default): a pretend command station.
+    /// simulator (default): a pretend command station with pretend trains.
+    /// marklin_can: the real layout, through the command station set with
+    /// set_command_station.
     pub station: Option<StationChoice>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CommandStationParams {
+    /// Host name or IP address, optionally with ":port" (default port 15731).
+    /// An SRSEII Gleisbox is usually "modellbahn".
+    pub host: Option<String>,
+    /// tcp (default) or udp.
+    pub transport: Option<NetTransport>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StationTest {
+    pub host: String,
+    pub transport: NetTransport,
+    /// The devices on the command station's bus that answered.
+    pub members: Vec<BusMember>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FoundStations {
+    /// Märklin command stations found; use one with set_command_station.
+    pub stations: Vec<FoundStation>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1041,7 +1071,7 @@ impl RailCraftServer {
     }
 
     #[tool(
-        description = "Rename a block, change its colour, or put it in an area (a station, the line…; area 0 takes it out)."
+        description = "Rename a block, change its colour, put it in an area (a station, the line…; area 0 takes it out), or set the s88 feedback contact that reports it occupied (feedback: {module, contact}, from 1; module 0 removes it)."
     )]
     async fn update_block(&self, Parameters(p): Parameters<UpdateBlockParams>) -> ToolResult<BlockView> {
         self.edit(|d| d.update_block(p.block, &p.changes))
@@ -1102,7 +1132,7 @@ impl RailCraftServer {
     // --- Operating ---
 
     #[tool(
-        description = "Start operating the open layout with a command station (station: simulator). Turnout positions saved with the layout are restored. Track power starts off: switch it on with set_power."
+        description = "Start operating the open layout with a command station (station: simulator, or marklin_can for the real layout at the address from set_command_station). Turnout positions saved with the layout are restored. Track power starts off: switch it on with set_power."
     )]
     async fn start_operating(
         &self,
@@ -1112,6 +1142,72 @@ impl RailCraftServer {
         Ok(self
             .op
             .start(doc.layout(), doc.path(), p.station.unwrap_or_default()))
+    }
+
+    #[tool(
+        description = "Set the network address of the layout's Märklin command station (a Central Station, or a Gleisbox with an SRSEII or other CAN gateway), kept with the layout. Leave both out to read it. Then start_operating with station marklin_can."
+    )]
+    async fn set_command_station(
+        &self,
+        Parameters(p): Parameters<CommandStationParams>,
+    ) -> ToolResult<StationSettings> {
+        if p.host.is_none() && p.transport.is_none() {
+            return self.with_doc(false, |d| Ok(d.command_station())).map(Json);
+        }
+        self.edit(|d| Ok(d.set_command_station(p.host.as_deref(), p.transport)))
+    }
+
+    #[tool(
+        description = "Connect to a Märklin command station and list the devices on its bus (Gleisbox, Mobile Station 2, Link S88…) without changing anything. host and transport default to the layout's command station.",
+        annotations(read_only_hint = true)
+    )]
+    async fn test_command_station(
+        &self,
+        Parameters(p): Parameters<CommandStationParams>,
+    ) -> ToolResult<StationTest> {
+        let mut settings = self.with_doc(false, |d| Ok(d.command_station()))?;
+        if let Some(h) = p.host {
+            settings.host = h;
+        }
+        if let Some(t) = p.transport {
+            settings.transport = t;
+        }
+        let s = settings.clone();
+        let members = tokio::task::spawn_blocking(move || {
+            marklin::probe(
+                &s,
+                marklin::UDP_LISTEN_PORT,
+                std::time::Duration::from_millis(1500),
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        if members.is_empty() {
+            return Err(format!(
+                "connected to {}, but no Märklin device answered; is the Gleisbox switched on?",
+                settings.host
+            ));
+        }
+        Ok(Json(StationTest {
+            host: settings.host,
+            transport: settings.transport,
+            members,
+        }))
+    }
+
+    #[tool(
+        description = "Look for Märklin command stations on the network (a ping broadcast, and the SRSEII's usual name modellbahn).",
+        annotations(read_only_hint = true)
+    )]
+    async fn find_command_stations(&self) -> ToolResult<FoundStations> {
+        let stations = tokio::task::spawn_blocking(|| {
+            marklin::discover(marklin::UDP_LISTEN_PORT, std::time::Duration::from_millis(1500))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        Ok(Json(FoundStations { stations }))
     }
 
     #[tool(description = "Stop operating: track power off, command station disconnected.")]

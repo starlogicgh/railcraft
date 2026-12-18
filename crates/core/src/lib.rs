@@ -23,8 +23,8 @@ pub use benchwork::{
 pub use geometry::{Connector, PieceGeometry, Pose, Segment, Slips, TrackPath};
 pub use heights::{HeightConflict, HeightReport};
 pub use layout::{
-    Area, AreaId, Block, BlockId, Color, HeightRules, Layer, LayerId, LayerKind, Layout, PieceId,
-    PlacedPiece, Shape, ShapeId, ShapeKind, TrackSupport,
+    Area, AreaId, Block, BlockId, Color, FeedbackContact, HeightRules, Layer, LayerId, LayerKind, Layout,
+    NetTransport, PieceId, PlacedPiece, Shape, ShapeId, ShapeKind, StationSettings, TrackSupport,
 };
 pub use snap::{SnapCandidate, attach_piece, find_snap, flip_piece, joined_to, pose_for_connection};
 pub use switches::{AccessoryProtocol, Port, SwitchControl, SwitchPosition};

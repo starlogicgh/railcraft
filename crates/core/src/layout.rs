@@ -119,6 +119,56 @@ pub struct Block {
     /// The part of the layout it belongs to: a station, the line…
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub area: Option<AreaId>,
+    /// The feedback contact that reports the block occupied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<FeedbackContact>,
+}
+
+/// A feedback contact on the command station's bus: s88 module and the
+/// contact on it, both counted from 1 (module 2, contact 5 is the 21st
+/// contact with 16-contact modules).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub struct FeedbackContact {
+    pub module: u16,
+    pub contact: u16,
+}
+
+impl std::fmt::Display for FeedbackContact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "s88 {}/{}", self.module, self.contact)
+    }
+}
+
+/// How the PC reaches a command station over the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NetTransport {
+    /// A TCP connection (port 15731 for Märklin CAN): notices a lost
+    /// connection at once.
+    #[default]
+    Tcp,
+    /// UDP datagrams (sent to port 15731, received on 15730).
+    Udp,
+}
+
+/// The command station the layout runs on, kept with the layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct StationSettings {
+    /// Host name or IP address, optionally with ":port".
+    pub host: String,
+    #[serde(default)]
+    pub transport: NetTransport,
+}
+
+impl Default for StationSettings {
+    fn default() -> Self {
+        Self {
+            host: "modellbahn".into(),
+            transport: NetTransport::Tcp,
+        }
+    }
 }
 
 /// A track piece placed on the layout.
@@ -360,6 +410,9 @@ pub struct Layout {
     /// Benchwork modules drawn by hand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modules: Vec<crate::benchwork::BenchModule>,
+    /// The network command station (Märklin CAN) the layout runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station: Option<StationSettings>,
     next_id: u64,
 }
 
@@ -645,6 +698,7 @@ impl Layout {
             name: name.into(),
             color,
             area: None,
+            feedback: None,
         });
         id
     }

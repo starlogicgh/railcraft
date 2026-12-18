@@ -14,6 +14,9 @@ pub use trains::{DEFAULT_SEND_SPEED, Placement, Spot};
 
 /// How many log entries are kept.
 const LOG_SIZE: usize = 500;
+/// A feedback contact must report free this long before its block counts
+/// as free: wheels on dirty rails make contacts flicker.
+pub const FREE_AFTER: Duration = Duration::from_millis(800);
 /// Highest function number (DCC F0–F68).
 const MAX_FUNCTION: u8 = 68;
 
@@ -112,6 +115,8 @@ pub struct Controller {
     switches: BTreeMap<u64, Switch>,
     locos: BTreeMap<LocoAddress, Loco>,
     feedback: BTreeMap<(u16, u16), bool>,
+    /// Blocks whose contact reported free, and when they count as free.
+    freeing: BTreeMap<u64, Duration>,
     log: VecDeque<LogEntry>,
     next_seq: u64,
     revision: u64,
@@ -157,6 +162,7 @@ impl Controller {
             switches,
             locos: BTreeMap::new(),
             feedback: BTreeMap::new(),
+            freeing: BTreeMap::new(),
             log: VecDeque::new(),
             next_seq: 1,
             revision: 1,
@@ -179,6 +185,17 @@ impl Controller {
 
     /// The heartbeat: trains are followed and driven safely.
     pub fn tick(&mut self, now: Duration) {
+        let due: Vec<u64> = self
+            .freeing
+            .iter()
+            .filter(|(_, t)| **t <= now)
+            .map(|(b, _)| *b)
+            .collect();
+        for block in due {
+            self.freeing.remove(&block);
+            self.occupancy(block, false, now);
+            self.changed();
+        }
         self.tick_trains(now);
     }
 
@@ -556,6 +573,17 @@ impl Controller {
                 occupied,
             } => {
                 self.feedback.insert((module, contact), occupied);
+                if let Some(&block) = self.config.feedback.get(&(module, contact)) {
+                    if occupied {
+                        // Still occupied after a flicker: nothing changed.
+                        let flicker = self.freeing.remove(&block).is_some();
+                        if !flicker && self.occupancy.get(&block) != Some(&true) {
+                            self.occupancy(block, true, now);
+                        }
+                    } else if self.occupancy.get(&block) == Some(&true) {
+                        self.freeing.insert(block, now + FREE_AFTER);
+                    }
+                }
             }
             StationEvent::AccessoryDone {
                 protocol,

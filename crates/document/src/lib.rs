@@ -10,7 +10,7 @@ mod views;
 pub use railcraft_core::switches::{
     AccessoryProtocol, DEFAULT_SWITCH_TIME_MS, Port, SwitchControl, SwitchPosition,
 };
-pub use railcraft_core::{BenchPartKind, TrackSupport};
+pub use railcraft_core::{BenchPartKind, FeedbackContact, NetTransport, StationSettings, TrackSupport};
 pub use views::*;
 
 use railcraft_catalog::{CatalogPiece, Category, TrackSystem, builtin_systems};
@@ -48,6 +48,8 @@ pub enum OpError {
     UnknownArea(u64),
     #[error("{0}")]
     NameTaken(String),
+    #[error("invalid feedback contact: {0}")]
+    InvalidFeedback(String),
     #[error("no shape with id {0}; get_layout lists the shapes")]
     UnknownShape(u64),
     #[error(
@@ -533,7 +535,34 @@ impl Document {
             pieces: pieces.iter().map(|p| p.id.0).collect(),
             length_mm: round(pieces.iter().map(|p| p.main_length()).sum()),
             area: b.and_then(|b| b.area).map(|a| a.0),
+            feedback: b.and_then(|b| b.feedback),
         }
+    }
+
+    /// The command station the layout runs on ("modellbahn" over TCP when
+    /// none is set).
+    pub fn command_station(&self) -> StationSettings {
+        self.layout.station.clone().unwrap_or_default()
+    }
+
+    /// Set the network address of the layout's command station.
+    pub fn set_command_station(
+        &mut self,
+        host: Option<&str>,
+        transport: Option<NetTransport>,
+    ) -> StationSettings {
+        let mut s = self.command_station();
+        if let Some(h) = host {
+            s.host = h.trim().to_owned();
+        }
+        if let Some(t) = transport {
+            s.transport = t;
+        }
+        if self.layout.station.as_ref() != Some(&s) {
+            self.layout.station = Some(s.clone());
+            self.changed();
+        }
+        s
     }
 
     /// How many of each article the layout uses.
@@ -1660,6 +1689,22 @@ impl Document {
         if let Some(a) = changes.area.filter(|a| *a != 0) {
             self.layout.area(AreaId(a)).ok_or(OpError::UnknownArea(a))?;
         }
+        if let Some(f) = changes.feedback.filter(|f| f.module != 0) {
+            if f.contact == 0 {
+                return Err(OpError::InvalidFeedback("contacts are counted from 1".into()));
+            }
+            if let Some(other) = self
+                .layout
+                .blocks
+                .iter()
+                .find(|b| b.id.0 != id && b.feedback == Some(f))
+            {
+                return Err(OpError::InvalidFeedback(format!(
+                    "{f} already reports block {} ({})",
+                    other.id.0, other.name
+                )));
+            }
+        }
         let block = self
             .layout
             .block_mut(BlockId(id))
@@ -1672,6 +1717,9 @@ impl Document {
         }
         if let Some(a) = changes.area {
             block.area = (a != 0).then_some(AreaId(a));
+        }
+        if let Some(f) = changes.feedback {
+            block.feedback = (f.module != 0).then_some(f);
         }
         self.changed();
         Ok(self.block_view(BlockId(id)))

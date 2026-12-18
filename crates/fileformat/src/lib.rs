@@ -13,8 +13,9 @@ pub const DESIGN_EXTENSION: &str = "railcraft";
 /// roadbed/trackbed widths. 5: decoder addresses of turnouts and slips.
 /// 6: areas, names of turnouts and slips, and the area of blocks.
 /// 7: benchwork modules drawn by hand. 8: modules built board by board.
+/// 9: feedback contacts of blocks and the layout's command station.
 /// Older versions load: missing parts get defaults (see `Layout::normalize`).
-pub const DESIGN_FORMAT_VERSION: u32 = 8;
+pub const DESIGN_FORMAT_VERSION: u32 = 9;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -192,7 +193,7 @@ mod tests {
         m.legs = Some(vec![railcraft_core::glam::DVec2::new(40.0, 40.0)]);
         let file = DesignFile::new(layout);
         let json = file.to_json().unwrap();
-        assert!(json.contains("\"format_version\": 8"), "{json}");
+        assert!(json.contains("\"format_version\": 9"), "{json}");
         assert_eq!(DesignFile::from_json(&json).unwrap(), file);
 
         let old = r#"{"format_version": 4, "layout": {"name": "v4", "pieces": [], "next_id": 1}}"#;

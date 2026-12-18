@@ -180,6 +180,9 @@ pub struct BlockView {
     /// The area it belongs to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area: Option<u64>,
+    /// The feedback contact that reports it occupied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<railcraft_core::FeedbackContact>,
 }
 
 /// Changes to a block; leave out what stays the same.
@@ -190,6 +193,9 @@ pub struct BlockChanges {
     pub color: Option<String>,
     /// Area id to put it in; 0 takes it out of its area.
     pub area: Option<u64>,
+    /// The s88 contact that reports it occupied ({"module": 2, "contact": 5},
+    /// both from 1); module 0 removes it.
+    pub feedback: Option<railcraft_core::FeedbackContact>,
 }
 
 /// Shape geometry in mm.
